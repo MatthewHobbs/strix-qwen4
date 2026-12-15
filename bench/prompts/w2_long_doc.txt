@@ -1,0 +1,248 @@
+You are auditing the `strix-qwen4` bare-metal inference engine documentation and implementation below.
+
+=== FILE 1: docs/ARCHITECTURE.md ===
+# `strix-qwen4` — Bare-Metal HIP/C++ Inference Engine for Qwen4-35B-A3B on AMD Ryzen AI Max+ 395 (`gfx1151`)
+
+## 1. Silicon Characterization & Roofline Analysis (Measured on Target Hardware)
+
+All ceilings below were measured directly on this machine (**AMD Ryzen AI Max+ 395**, Radeon 8060S `gfx1151`, 40 CUs / 20 WGPs, 2900 MHz, 128 GB unified LPDDR5X-8000, Linux 7.3.8, ROCm 7.17.0):
+
+| Metric | Theoretical Ceiling | Measured (`bench_hw_probe`) | Utilization |
+|---|---|---|---|
+| LPDDR5X-8000 Streaming Read | 256.0 GB/s (256-bit @ 8000 MT/s) | **240.6 GB/s** | 94.0% |
+| LPDDR5X-8000 Read+Write (GDN State) | 256.0 GB/s | **204.7 GB/s** | 80.0% |
+| 32 MB On-Die MALL Cache (L3) | ~1.0 TB/s | **955.8 GB/s** | 4.0× DRAM |
+| WMMA FP16 → FP32 (`v_wmma_f32_16x16x16_f16_w32`) | ~59.4 TFLOP/s | **51.26 TFLOP/s** | 86.3% |
+| WMMA INT8 → INT32 (`v_wmma_i32_16x16x16_iu8_w32`) | ~59.4 TOPS | **53.45 TOPS** | 90.0% |
+| VALU INT8 Dot4 (`v_dot4_i32_iu8`) | ~29.7 TOPS | **27.03 TOPS** | 91.0% |
+| Large `hipMalloc` Pool (Transparent GTT) | 112 GiB GTT | **40 GB OK @ 236.4 GB/s** | Full BW |
+
+### Critical Unified-Memory Discovery (CPU L3 Coherency Snooping)
+When a 16 MB buffer is initialized by the Zen 5 CPU (`memset`), dirty lines sit in Zen 5's 64 MB L3 cache and throttle the GPU's first read down to **82–145 GB/s** due to Infinity Fabric probe/writeback traffic. Once owned/written by the GPU (`hipMalloc`), the same 16 MB buffer hits the **32 MB MALL cache at 955 GB/s**.
+- **Rule 1**: All GPU weights, activations, KV caches, and Gated DeltaNet states live in GPU-owned `hipMalloc` buffers (zero CPU writes on the hot path).
+- **Rule 2**: The 20.5B Engram (`per_layer_token_embd`, 11.52 GB in `IQ4_NL`) is `mmap()`'d directly on the Zen 5 host — only 16 scattered rows (**1.15 KB/token**) are gathered and dequantized by Zen 5 into an 8 KB pinned buffer in **~2 µs**, overlapping completely with Layer 0 on the GPU and keeping the GPU's 32 MB MALL 100% unpolluted.
+
+### Qwen4-35B-A3B Active Footprint & Theoretical Throughput Ceilings
+
+Model geometry (`Qwen/Qwen4-35B-A3B`, 40 backbone layers + 1 built-in MTP layer):
+- `H = 2048`, `hc_count = 4` (`hc_dim = 8192`, `hc_lowrank = 256`), `vocab = 248,320`
+- **30× Gated DeltaNet**: `16 K heads × 128`, `32 V heads × 128`, `conv_kernel = 4`, sigmoid output gate, FP32 state (`2.0 MB/layer` = `60 MB` total, `120 MB` R+W/step)
+- **10× QSA Full Attention**: `16 Q heads × 256` (interleaved with output sigmoid gate), `2 KV heads × 256`, RoPE dim 64 (`theta=1e7`), Indexer `4 Q / 1 K × 128`, `compress_ratio = 4`, budget `2048` (`top-512` blocks + tail)
+- **40× MoE**: `256` routed experts (`top-8`, `I = 512`) + `1` sigmoid-gated shared expert (`I = 512`)
+- **Layer 2 (idx 1) PLE/Engram**: `16` hashed n-gram heads (8 bigram + 8 trigram), `128` dim each (`2048` total), dilated causal conv1d (`k=4, d=3`)
+- **Layer 41 (idx 40) Native MTP**: `eh_proj (4096→2048 × 4 streams)` → `QSA` → `MoE` → `hc_head_mixer` → shared `lm_head`
+
+| Component (Active / 1 Token) | Params | Native `UD-Q4_K_XL` Bytes | Turbo W4 Bytes |
+|---|---|---|---|
+| HyperConnections (80 blocks + final mixer) | 342 M | 363 MB (`SQ8`) | 214 MB (`SQ4A`) |
+| Gated DeltaNet Projections (30 layers) | 1,011 M | 1,074 MB (`SQ8`) | 632 MB (`SQ4A`) |
+| GDN Recurrent State R+W (30 layers, FP32) | — | 126 MB (R+W) | 126 MB (R+W) |
+| QSA Projections + Indexer (10 layers) | 286 M | 317 MB (`SQ8`+`F16`) | 191 MB (`SQ4A`) |
+| MoE Shared Experts + Routers (40 layers) | 147 M | 176 MB (`SQ8`+`F16`) | 109 MB (`SQ4A`) |
+| MoE Active Routed Experts (Top-8 × 40) | 1,007 M | 685 MB (`SQ4A`/`SQ5A`) | 629 MB (`SQ4A`) |
+| PLE Layer 2 Projections (1 layer) | 21 M | 42 MB (`F16`) | 13 MB (`SQ4A`) |
+| `lm_head` (`248320 × 2048`) | 509 M | 445 MB (`SQ6`) | 318 MB (`SQ4A`) |
+| **Total 1-Token Decode Footprint** | **3.32 B** | **3.23 GB** | **2.23 GB** |
+| **Roofline Ceiling (No MTP, @ 240 GB/s)** | — | **74.3 tok/s** | **107.6 tok/s** |
+| **Roofline Ceiling (MTP K=3, 3.07 acc/step, W4 draft head)** | — | **~135 tok/s** | **~185 tok/s** |
+
+### Prefill Roofline (`M = 512..2048`)
+- Ridge point for INT8 WMMA (`53.45 TOPS / 240.6 GB/s`) = **222 OPs/byte**:
+  - `SQ8` dense projections (`1.06 B/w`) transition to compute-bound at **`M >= 118` tokens**.
+  - `SQ4A` MoE experts (`0.625 B/w`) transition to compute-bound at **`M >= 69` tokens** per expert (typically ~16 tokens/expert at `M = 512`, so MoE remains bandwidth/mixed-bound while dense projections are compute-bound!).
+- Active FLOPs/token ≈ `2 × 2.79B = 5.58 GFLOPs` (+ attention/GDN ~0.3 GFLOPs ≈ `5.9 GFLOPs/tok`).
+  - Theoretical compute ceiling at 53.45 TOPS: **~9,000 tok/s** (realizable with MoE routing & memory overheads: **~1,500–3,500 tok/s** prefill, i.e., **~150–300 ms TTFT for 512 tokens**!).
+
+## 2. Engine Architecture & Key `gfx1151` Optimizations
+
+1. **Wave32-Native SoA Quantization Formats (`SQ8_G32`, `SQ4A_G32`, `SQ5A_G32`, `SQ6_G16`)**:
+   - Repacked once on 32 Zen 5 OpenMP threads from Unsloth GGUF (`UD-Q4_K_XL`) in **~3.3 s** with zero legacy struct padding.
+   - Contiguous 128-bit `uint4` loads across Wave32, nibble packing aligned directly to hardware `v_dot4_i32_iu8` (unsigned weights × signed `ActQ8_G32` activations) and `v_wmma_i32_16x16x16_iu8_w32` (zero float dequant in the inner dot loop!).
+   - SWAR 5-bit high-bit expansion (`((m * 0x02040810u) & 0x10101010u)`) unpacks 4 high bits of `SQ5A_G32` in 2 ALU instructions with zero carry overflow.
+2. **Specialized Dual-Regime Linear Kernels (`gemv_dot4.hip` + `gemm_wmma.hip`)**:
+   - **Decode / MTP Verify (`M <= 12`)**: 1-lane-per-32-element-group 128-bit `uint4` `v_dot4_i32_iu8` GEMV with multi-token VGPR weight reuse (`M_BATCH = 1..4`) and atomic-free 2-wave/4-wave intra-block Split-K for narrow-`N` / wide-`K` matrices (`hc_down_inject` `8192→260`, `ssm_beta_alpha` `2048→64`, `attn_k/v`). Achieves **230.5 GB/s** on `lm_head` (**95.8% of measured LPDDR5X peak**).
+   - **Prefill (`M > 12`)**: Three shape-specialized zero-spill (`ScratchSize: 0`) `v_wmma_i32_16x16x16_iu8_w32` kernels with L2/MALL-aware swizzled tile scheduling (`block_m` inner, `block_n` outer), `BK = 64` (2 quant groups per `__syncthreads()`), bank-conflict-free 128-bit `ds_load_b128` (`LDS_U4_STRIDE = 5`), and hoisted scale VGPRs:
+     - `BM=64, BN=128, BK=64` (8 Wave32s, `2×2` tiles/warp) for standard `M > 32, N > 512` (up to **19.4 TOPS** quantized INT8 WMMA)
+     - `BM=32, BN=64, BK=64` for narrow-`N` prefill (`hc_down_inject`, `N <= 512`) saturating all 40 CUs
+     - `BM=16, BN=128, BK=64` for short prompts (`13 <= M <= 32`) eliminating `BM=64` padding waste
+3. **Dual-Path Gated DeltaNet (`gated_deltanet.hip`)**:
+   - **Decode / MTP Verify (`M < 32`)**: Barrier-free 256-block Wave32 register-resident recurrence (`#pragma unroll` keeps all 64 state floats in true VGPRs, **0 bytes scratch spill!**), loading `S` ONCE, advancing all `M` tokens in VGPRs, and storing `S` ONCE (**0.0125 ms/layer at `M=1` = 336 GB/s MALL; 0.0153 ms at `M=4` = 3.26× amortization!**).
+   - **Prefill (`M >= 32`)**: Exact **Chunked WY Parallel FP16 WMMA Gated DeltaNet (`C = 32`)** transforming the serial recurrence into parallel intra-chunk unit-lower-triangular inversion $T = (I + A)^{-1}$ + `O(M/32)` inter-chunk hardware `v_wmma_f32_16x16x16_f16_w32` updates with FP32 VGPR state residency (`max_err = 1.2e-3`, bit-compatible `[32, 8, 2, 64, 16]` state layout) + time-parallel Conv1D (`k=4`) + fused `RMSNormGated + ActQ8` epilogue.
+   - **Speculative Rollback**: O(1) pointer swap on full acceptance (`a == K+1`); MALL-cached micro-replay on partial acceptance (`a < K+1`).
+4. **Zero-Sync Deduplicated Decode MoE & GPU-Native Grouped Prefill MoE (`moe_fused.hip`)**:
+   - **Router**: 40-CU parallel 65-block GEMV (`M <= 12`) / FP16 WMMA (`M > 12`) + 1-wave exact softmax top-8 selection (**6.5× faster** than single-block router).
+   - **Decode (`M <= 8`)**: Zero-sync on-GPU expert deduplication table (`M > 1`; skipped for `M == 1` with `MAX_T=1` template specialization), fused `Gate + Up + SiLU*Mul + Direct ActQ8` pass (eliminating `inter_f32` global round-trips & 40 quantize launches), and atomic-free direct accumulation for `M == 1`.
+   - **Prefill (`M > 8`)**: Eliminates all **40 host `hipStreamSynchronize` stalls** and collapses **~51,200 per-expert kernel launches → 120 GPU launches total** via on-GPU counting sort + adaptive `BM=16` (`M<256`) / `BM=32` (`M>=256`) tile descriptors, ONE-launch fused `Gate+Up+SiLU+ActQ8` WMMA loading `X_q8[s_tok]` directly from L2 cache, and ONE-launch `Down + Weighted Scatter-Add` WMMA (**92.3% of LPDDR5X peak at `M=128`**!).
+5. **Fused HyperConnections (`hyper_conn.hip`)**:
+   - Fused grouped `RMSNorm + ActQ8`, fused `split + scale + SiLU + 2*sigmoid(inject) + ActQ8`, and 256-block barrier-free `hc_up + sigmoid(gate)*xn + 4-stream collapse` with `M_BATCH` weight reuse (eliminating `buf_gate_hc_` global memory round-trips).
+6. **Barrier-Free Wave32 QSA Flash-Attention & Incremental Block-Pooled Sparse Indexer (`qsa_attention.hip`)**:
+   - 1 Wave32 per Q-head (`32 lanes × 8 dims = 256`), 8 Q-heads/block sharing 1 KV head in L1 (`GQA 8:1`), 128-bit `uint4` FP16 K/V loads, **zero `__syncthreads()`** (**6.7× faster** at `M=512`), plus GPU binary-search top-512 block selector for `seq_len > 2048` maintaining flat prefill throughput past 2048 tokens.
+7. **Zero-Copy Heterogeneous 20B Engram (`ple_engram.hip` + Zen 5 host)**:
+   - `mmap()` on Zen 5 host + 64-bit SplitMix/XOR/prime hash with EOS segment reset + 16-row `IQ4_NL` gather into 8 KB pinned buffer staged cleanly via `hipMemcpyAsync` to guarantee L2/MALL coherency (`Coherent Host Access: FALSE`).
+8. **Native `blk.40` MTP with Lossless W4 Draft Head & Optional `--hip-graph` Capture**:
+   - Built-in `blk.40` drafts `K` tokens using a 318 MB `SQ4A_G32` shadow copy of `output.weight` (**+13.1% faster MTP** with identical lossless `SQ6_G16` target verification).
+   - Full device-pointer `start_pos_dev` indirection + 2-parity state tracking enables single-call `hipGraphLaunch` (`--hip-graph`); empirically, ROCm's shared-memory HSA AQL user-mode queues on Strix Halo already overlap eager kernel dispatch with DRAM streaming at zero bubble overhead.
+
+## 3. Verified Silicon Benchmarks (Real `Qwen4-35B-A3B-UD-Q4_K_XL` Weights)
+
+### A. Micro-Kernel Benchmarks (`build/test_kernels`)
+All 4 Wave32-native formats (`SQ8_G32`, `SQ4A_G32`, `SQ5A_G32`, `SQ6_G16`), register-resident GDN + replay, Chunked-WY WMMA GDN (`M=75` non-mult-32), and PLE dilated Conv1D (`k=4, d=3`) pass 100%:
+- `SQ8_G32`  (`4096×2048`): `M=1` **604–681 GB/s** (MALL) | `M=4` **320–378 GB/s** | `WMMA512` **13.6–15.5 TOPS**
+- `SQ4A_G32` (`4096×2048`): `M=1` **482–518 GB/s** (MALL) | `M=4` **201–223 GB/s** | `WMMA512` **15.0–19.4 TOPS**
+- `GDN Wave32 Register-Resident`: `M=1` **0.0125–0.0135 ms** (**310–336 GB/s**) | `M=4` **0.0153–0.0172 ms** (**3.14–3.26× amortization**) | `out_max_err = 4.77e-7`, `replay_state_err = 7.45e-9`
+- `GDN Chunked-WY FP16 WMMA`: `M=75` `out_max_err = 1.20e-3`, `state_max_err = 1.53e-4`
+
+### B. Per-Component Optimization Progression (`build/profile_breakdown`, Warm 2900 MHz Boost, Lossless `UD-Q4_K_XL`)
+
+| Workload | Baseline | After Batch 1 | Final (Batch 2) | Total Speedup |
+|---|---:|---:|---:|---:|
+| **Decode `M=1`** (profiled w/ 240 syncs) | 33.47 ms | 23.88 ms | **22.91 ms** (*21.4 ms stream*) | **1.46×** |
+| **MTP Verify `M=4`** | 47.21 ms | 34.75 ms | **32.43 ms** (123.3 tok/s ceil) | **1.46×** |
+| **Prefill `M=128`** (warm steady-state) | 340.38 ms (376 tok/s) | 312.59 ms (410 tok/s) | **199.49 ms (641.6 tok/s)** | **1.71×** |
+| **Prefill `M=512`** (warm steady-state) | 758.75 ms (675 tok/s) | 671.59 ms (762 tok/s) | **375.16 ms (1,364.8 tok/s)** | **2.02×** |
+
+Key per-component speedups (`M=1` / `M=512`):
+- **MoE Router (`40×`)**: `6.79 → 1.10 ms` (**6.2×** at `M=1`) | `17.62 → 7.41 ms` (**2.4×** at `M=512`)
+- **QSA Attention (`10×`)**: `56.98 → 10.89 ms` (**5.2×** at `M=512`)
+- **GDN Projections (`30×`)**: `161.12 → 68.92 ms` (**2.34×** at `M=512`)
+- **GDN Recurrence (`30×`)**: `1.43 → 1.07 ms` (`M=1`) | `89.27 → 49.21 ms` (**1.81×** at `M=512`)
+- **MoE FFN + Shared (`40×`)**: `5.88 → 4.77 ms` (`M=1`) | `285.45 → 129.34 ms` (**2.21×** at `M=512`, **92.3% DRAM peak** at `M=128`)
+- **LM Head (`output.weight`, `SQ6_G16`)**: `2.35 → 1.95 ms` (**230.5 GB/s = 95.8% DRAM peak!**)
+
+### C. End-to-End Qwen4-35B-A3B Generation & Long-Context Prefill (`build/strix-qwen4`)
+
+| Configuration | Prompt / Length | Decode Speed | ms/tok | MTP Stats |
+|---|---|---:|---:|---|
+| **Lossless `UD-Q4_K_XL`, `--mtp 0`** | C++20 SPSC Ring Buffer (191 tok) | **46.21 tok/s** | 21.64 ms | — |
+| **Lossless `UD-Q4_K_XL`, `--mtp 1`** | C++20 SPSC Ring Buffer (191 tok) | **67.90 tok/s** | 14.73 ms | 91.0% acc, 1.91 tok/step |
+| **Lossless `UD-Q4_K_XL`, `--mtp 2`** | C++20 SPSC Ring Buffer (191 tok) | **69.92 tok/s** | 14.30 ms | 68.5% acc, 2.37 tok/step |
+| **Lossless `UD-Q4_K_XL`, `--mtp 3`** | C++20 SPSC Ring Buffer (191 tok) | **71.28 tok/s** | 14.03 ms | 60.8% acc, 2.82 tok/step |
+| Lossless `UD-Q4_K_XL`, `--mtp 3 --no-draft-lm-w4` | C++20 SPSC Ring Buffer (191 tok) | 63.00 tok/s | 15.87 ms | 52.7% acc, 2.58 tok/step |
+| **Lossless `UD-Q4_K_XL`, `--mtp 3`** | Structured Prose ("Capital of France", 36 tok) | **79.55 tok/s** | 12.57 ms | 69.4% acc, 3.08 tok/step |
+| **Turbo W4 (`--turbo-w4`), `--mtp 0`** | C++20 SPSC Ring Buffer (191 tok) | **60.70 tok/s** | 16.48 ms | — |
+| **Turbo W4 (`--turbo-w4`), `--mtp 1`** | C++20 SPSC Ring Buffer (191 tok) | **79.14 tok/s** | 12.64 ms | 78.5% acc, 1.79 tok/step |
+| **Turbo W4 (`--turbo-w4`), `--mtp 3`** | Structured Prose ("Capital of France") | **113.36 tok/s** | 8.82 ms | 100.0% acc, 4.00 tok/step |
+
+Long-context Prefill (including **QSA Sparse Top-512 Indexer activation past 2048 tokens**, cold single-run TTFT):
+- `N = 512` (Cold TTFT / Warm Steady-State): **560.0 ms (914.2 tok/s)** / **375.2 ms (1,364.8 tok/s)**
+- `N = 2048` (Dense QSA): **2,071.8 ms (988.5 tok/s)**
+- `N = 2560` (**Sparse QSA Indexer Active**): **2,608.5 ms (981.4 tok/s — 99.3% sustained prefill speed past 2048 ctx!)**
+
+
+=== FILE 2: src/model/qwen4_engine.hip (selected methods) ===
+```cpp
+
+void Qwen4Engine::init_draft_vocab() {
+    draft_vocab_base_n_ = 0;
+    draft_vocab_active_n_ = 0;
+    d_draft_vocab_ids_ = nullptr;
+    if ((!dflash_.available && !mtp_.available) || opts_.draft_vocab <= 0 || opts_.draft_vocab >= cfg_.vocab_size) {
+        return;
+    }
+    const int32_t V = cfg_.vocab_size;
+    const int32_t base_target = std::min(opts_.draft_vocab, V - draft_vocab_ctx_max_);
+    draft_vocab_in_base_.assign(V, 0);
+    draft_vocab_ids_.clear();
+    draft_vocab_ids_.reserve(base_target + draft_vocab_ctx_max_);
+
+    // 1. Always include Qwen4 control / special tokens (EOS, im_end, think, tool_call, etc.)
+    const int32_t sp_lo = std::min(248040, V);
+    const int32_t sp_hi = std::min(248168, V);
+    for (int32_t id = sp_lo; id < sp_hi; ++id) {
+        draft_vocab_in_base_[id] = 1;
+        draft_vocab_ids_.push_back(id);
+    }
+    // 2. Fill remaining base slots with lowest BPE merge IDs (highest corpus frequency in Byte-Level BPE!)
+    for (int32_t id = 0; id < V && (int32_t)draft_vocab_ids_.size() < base_target; ++id) {
+        if (!draft_vocab_in_base_[id]) {
+            draft_vocab_in_base_[id] = 1;
+            draft_vocab_ids_.push_back(id);
+        }
+    }
+    std::sort(draft_vocab_ids_.begin(), draft_vocab_ids_.end());
+    draft_vocab_base_n_   = (int32_t)draft_vocab_ids_.size();
+    draft_vocab_active_n_ = draft_vocab_base_n_;
+    draft_vocab_ids_.resize(draft_vocab_base_n_ + draft_vocab_ctx_max_, 0);
+
+    size_t max_bytes = (size_t)(draft_vocab_base_n_ + draft_vocab_ctx_max_) * sizeof(int32_t);
+    d_draft_vocab_ids_ = static_cast<int32_t*>(weight_pool_.alloc(max_bytes));
+    gpu_memcpy_h2d(d_draft_vocab_ids_, draft_vocab_ids_.data(), (size_t)draft_vocab_base_n_ * sizeof(int32_t));
+}
+
+void Qwen4Engine::note_draft_vocab_tokens(const int32_t* ids, int32_t count) {
+    if (!d_draft_vocab_ids_ || count <= 0) return;
+    int32_t first_dirty = -1, last_dirty = -1;
+    // Scan from tail if huge prompt so the most recent context tokens always stay resident
+    int32_t start = std::max(0, count - draft_vocab_ctx_max_ * 4);
+    for (int32_t i = start; i < count; ++i) {
+        int32_t tok = ids[i];
+        if (tok < 0 || tok >= cfg_.vocab_size) continue;
+        if (draft_vocab_in_base_[tok]) continue;
+        if (draft_vocab_ctx_map_.find(tok) != draft_vocab_ctx_map_.end()) continue;
+
+        int32_t slot = draft_vocab_ctx_cur_;
+        draft_vocab_ctx_cur_ = (draft_vocab_ctx_cur_ + 1) % draft_vocab_ctx_max_;
+        int32_t abs_idx = draft_vocab_base_n_ + slot;
+        if (abs_idx < draft_vocab_active_n_) {
+            draft_vocab_ctx_map_.erase(draft_vocab_ids_[abs_idx]);
+        } else {
+            draft_vocab_active_n_ = abs_idx + 1;
+        }
+        draft_vocab_ids_[abs_idx] = tok;
+        draft_vocab_ctx_map_[tok] = slot;
+        if (first_dirty < 0 || slot < first_dirty) first_dirty = slot;
+        if (slot > last_dirty) last_dirty = slot;
+    }
+    if (first_dirty >= 0) {
+        int32_t n_up = last_dirty - first_dirty + 1;
+        HIP_CHECK(hipMemcpyAsync(
+            d_draft_vocab_ids_ + draft_vocab_base_n_ + first_dirty,
+            draft_vocab_ids_.data() + draft_vocab_base_n_ + first_dirty,
+            (size_t)n_up * sizeof(int32_t), hipMemcpyHostToDevice, stream_));
+    }
+}
+
+bool Qwen4Engine::load_dflash2(const std::string& dir_path) {
+    std::string cfg_path = dir_path + "/config.json";
+    std::string st_path  = dir_path + "/model.safetensors";
+
+
+// ...
+
+void Qwen4Engine::reset_state() {
+    if (state_parity_ != 0) {
+        for (auto& c : caches_) {
+            if (c.is_recurrent) {
+                std::swap(c.gdn_state_comm,  c.gdn_state_tent);
+                std::swap(c.conv_state_comm, c.conv_state_tent);
+            }
+        }
+        std::swap(ple_conv_comm_, ple_conv_tent_);
+        state_parity_ = 0;
+    }
+    gpu_memset_zero(cache_arena_.base(), cache_arena_.used());
+    ple_tok_history_.assign(cfg_.ple_ngram_size - 1, cfg_.ple_eos_token_id);
+    seq_pos_ = 0;
+    mtp_pos_ = 0;
+    df_cache_.min_valid_pos = 0;
+    draft_vocab_ctx_map_.clear();
+    draft_vocab_ctx_cur_  = 0;
+    draft_vocab_active_n_ = draft_vocab_base_n_;
+}
+
+// ============================================================================
+// Zero-Copy Host Token Embedding Lookup (IQ4_NL -> pinned buffer)
+// ============================================================================
+void Qwen4Engine::gather_token_embeddings(const std::vector<int32_t>& tokens, float* dst_host) {
+    const int32_t H = cfg_.hidden_size;
+    const size_t  row_bytes = ggml_type_row_bytes(tok_embd_src_->type, (uint64_t)H);
+    const int32_t M = (int32_t)tokens.size();
+    #pragma omp parallel for schedule(static) if(M >= 8)
+    for (int32_t m = 0; m < M; ++m) {
+
+```
+
+Answer these 3 specific questions strictly from the provided files, and conclude with a concise Markdown summary table:
+1. What are the measured LPDDR5X read bandwidth, 32 MB MALL cache bandwidth, and WMMA INT8 TOPS ceilings on gfx1151 in ARCHITECTURE.md?
+2. In `qwen4_engine.hip`, which memory pool allocates `d_draft_vocab_ids_`, and how does `reset_state()` handle `state_parity_`?
+3. How does `note_draft_vocab_tokens` select tokens on long prompts and keep them resident on GPU?

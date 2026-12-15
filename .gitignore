@@ -1,0 +1,27 @@
+# Build artifacts
+build/
+CMakeFiles/
+CMakeCache.txt
+*.o
+*.a
+*.so
+
+# Model weights & binaries
+*.gguf
+*.safetensors
+*.bin
+*.pt
+
+# Profiler & crash dumps
+gpucore.*
+core.*
+.rocprofv3/
+*.log
+*.prof
+*.db
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*~

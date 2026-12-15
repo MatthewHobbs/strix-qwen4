@@ -1,0 +1,153 @@
+# `strix-qwen4`
+
+A bare-metal **ROCm / HIP C++20** inference engine built from scratch for **Qwen4-35B-A3B** (hybrid Gated DeltaNet + Qwen Sparse Attention + 4-stream HyperConnections + 256-expert MoE + 20B Engram PLE + native `blk.40` MTP / optional DFlash2) on **AMD Ryzen AI Max+ 395** (Strix Halo, Radeon 8060S / `gfx1151`, 128 GB unified LPDDR5X-8000).
+
+Zero external inference frameworks (no llama.cpp, vLLM, SGLang, PyTorch, or Vulkan wrappers) and zero third-party HTTP/JSON dependencies.
+
+---
+
+## Highlights
+
+* **94–99.7% LPDDR5X-8000 DRAM Bandwidth on Decode & Verify (`gfx1151` Wave32):**
+  * Custom repacked SoA quantization formats (`SQ8_G32`, `SQ4A_G32`, `SQ5A_G32`, `SQ6_G16`) loaded from Unsloth GGUF (`UD-Q4_K_XL` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `IQ4_XS` / `IQ4_NL`) and mapped directly to `v_dot4_i32_iu8` and `v_wmma_i32_16x16x16_iu8_w32` with **0 VGPR spills** across 8/9 kernel files.
+  * **Zero-atomic deduplicated MoE decode/verify** (`240.0 GB/s = 99.7%` of measured 240.6 GB/s DRAM ceiling) and **`BK_FETCH=256` grouped WMMA MoE prefill** (`1,430–1,636 tok/s` cold prefill).
+  * **Dual-path Gated DeltaNet:** 305 GB/s MALL register-resident recurrence for decode/verify + hardware FP16 WMMA Chunked-WY (`C=32`) for prefill.
+  * **Hardware FP16 WMMA FlashAttention-2 + 40-CU Fixed-Slab Split-KV QSA** with deterministic zero-atomic top-512 sparse block selection.
+  * **Zero-copy 20B Engram (`per_layer_token_embd`):** stays host `mmap()`'d on Zen 5 (only `1.15 KB/token` gathered across 16 hashed n-gram heads), keeping the 32 MB MALL cache unpolluted.
+* **Lossless Adaptive Speculative Decoding (Greedy & Stochastic):**
+  * **`--mtp auto` (default):** Native `blk.40` MTP with drift-calibrated confidence gating (`K ∈ [1..6]`) + exact Leviathan et al. rejection & residual sampling via a **25.5 µs/row** 2-stage GPU Top-K kernel (`V = 248,320`, fused `presence_penalty` & `repetition_penalty`).
+  * **`--dflash2 <dir> --dflash2-block auto`:** Optional parallel 5-layer DFlash2 block-diffusion drafter (`B ∈ {4, 6, 8}`) reaching **194.3 tok/s lossless** (**225.4 tok/s** `--turbo-w4`) on structured JSON.
+* **SOTA Hybrid SSM (GDN+PLE) + QSA Radix Prefix Cache (`--cache-ram-gb 12`):**
+  * Content-addressed, reference-counted **256-token shared QSA KV blocks** (covering all 10 backbone QSA layers + MTP `blk.40`) paired with **63.2 MB pinned recurrent checkpoints** transferred via single-launch coalesced `uint4` GPU kernels.
+  * Automatically checkpoints `# Tools` + `system` boundaries, every message boundary, multi-part/`<system-reminder>` boundaries, and turn boundaries — surviving interleaved utility/subagent calls, ephemeral reminders, cancellations, and rollbacks with **~1.0–3.5 ms restore** and **100% bit-exact parity**.
+* **Bare-Metal OpenAI-Compatible HTTP/SSE Server (`--serve`):**
+  * Pure POSIX sockets + hand-written RFC 8259 JSON parser/serializer.
+  * Exact Qwen4 GGUF chat template (with `allow_special=false` anti-injection on message data), native `<think>` → `reasoning_content`, schema-typed `<tool_call>` XML ↔ OpenAI `tool_calls`, mid-prefill disconnect cancellation, and automatic **Qwen4-35B-A3B model-card sampling defaults** (`Thinking`: `T=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0`; `Non-thinking`: `T=0.7, top_p=0.80, top_k=20, presence_penalty=1.5`).
+
+---
+
+## Verified Silicon Benchmarks (`AMD Ryzen AI Max+ 395`, `gfx1151`)
+
+Measured on **Qwen4-35B-A3B `UD-Q4_K_XL`** + 20B Engram (100% identical greedy FNV-1a hashes across Raw, MTP-3, MTP-auto, and DFlash2-auto on all 5 workloads):
+
+### Real-World & Long-Context Decode Throughput
+| Workload | Input Ctx | Raw (`--mtp 0`) | **MTP-auto (Lossless)** | **DFlash2-auto (Lossless)** | **Best `--turbo-w4`** |
+|---|---:|---:|---:|---:|---:|
+| W1: Long HIP Code Audit | 6,605 tok | 51.6 tok/s | **96.8 tok/s** (`3.20` tok/step) | 82.1 tok/s | **99.1 tok/s** |
+| W2: Long Doc Needle Q&A | 9,288 tok | 51.4 tok/s | **117.9 tok/s** (`4.19` tok/step) | 86.6 tok/s | **146.5 tok/s** |
+| W3: `--think` Reasoning | 116 tok | 53.1 tok/s | **106.5 tok/s** (`3.27` tok/step) | 104.2 tok/s | **119.9 tok/s** |
+| W4: C++20 SPSC Codegen | 69 tok | 53.3 tok/s | **96.5 tok/s** (`2.94` tok/step) | 82.4 tok/s | **114.6 tok/s** |
+| W5: Structured JSON | 81 tok | 53.2 tok/s | **150.0 tok/s** (`5.06` tok/step) | **194.3 tok/s** (`7.73`) | **225.4 tok/s** |
+
+### Cold Prefill (`max_batch = 2048`, Lossless `UD-Q4_K_XL`)
+* `2,048` tokens (Dense QSA): **1,636.2 tok/s** (`1,251.7 ms`)
+* `6,605` tokens (Sparse QSA): **1,451.8 tok/s** (`4,549.5 ms`)
+* `9,288` tokens (Sparse QSA): **1,430.7 tok/s** (`6,491.9 ms`)
+
+### Multi-Turn Agent Harness (`omp`) Radix Prefix Cache
+| Scenario | Prompt | Cached | Restore Time | Prefill TTFT |
+|---|---:|---:|---:|---:|
+| Cold Turn 1 (`omp` system+tools) | 8,945 | 0 (0.0%) | — | 7,049 ms |
+| Turn 2 continuation | 9,103 | 8,945 (**98.3%**) | 1.0 ms (`0 MB` KV) | **324 ms** |
+| Turn 3 after interleaved utility calls + ephemeral reminder removed | 9,267 | 9,245 (**99.8%**) | 3.5 ms (`241 MB` KV) | **188 ms** (**37.5×** faster) |
+| Brand-new session (shared system+tools) | 8,934 | 8,907 (**99.7%**) | 1.0 ms (`0 MB` KV) | **191 ms** (**37×** faster) |
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full roofline analysis, kernel designs, and spill audit.
+
+---
+
+## Build
+
+Requires ROCm (tested on ROCm 7.17 / Linux 7.3) with `hipcc`, CMake ≥ 3.22, and OpenMP:
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+```
+
+Run the kernel unit tests & micro-benchmarks:
+
+```bash
+./build/test_kernels
+```
+
+---
+
+## Usage
+
+### 1. OpenAI-Compatible Server (Recommended for Coding Agents like `omp`)
+
+```bash
+./build/strix-qwen4 \
+  -m /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  -c 262144 \
+  -b 2048 \
+  --mtp auto \
+  --cache-ram-gb 12 \
+  --serve 8080
+```
+
+Endpoints:
+* `POST /v1/chat/completions` (streaming SSE & non-streaming, tool calls, `reasoning_content`, usage + `cached_tokens`)
+* `GET /v1/models`
+* `GET /v1/cache` (live Radix Prefix Cache occupancy, blocks, hits, misses, evictions)
+* `GET /health`
+
+### 2. Example `omp` (`~/.omp/agent/models.yml`) Configuration
+
+```yaml
+providers:
+  strix:
+    baseUrl: "http://127.0.0.1:8080/v1"
+    api: "openai-completions"
+    auth: "none"
+    models:
+      - id: "qwen4-35b-a3b"
+        name: "Qwen4-35B-A3B (Strix Halo MTP-auto)"
+        reasoning: true
+        thinking:
+          mode: "effort"
+          efforts: ["low", "high", "xhigh"]
+          defaultLevel: "high"
+        input: ["text"]
+        tokenizer: "qwen3"
+        supportsTools: true
+        contextWindow: 262144
+        maxTokens: 131072
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+        compat:
+          thinkingFormat: "qwen"
+          qwenTemplateReasoningEffort: true
+          reasoningContentField: "reasoning_content"
+          requiresReasoningContentForToolCalls: true
+          supportsReasoningEffort: true
+          supportsDeveloperRole: true
+          supportsUsageInStreaming: true
+          maxTokensField: "max_tokens"
+          streamIdleTimeoutMs: 0
+```
+
+Then launch:
+
+```bash
+omp --model strix/qwen4-35b-a3b
+```
+
+### 3. Direct CLI Inference & Benchmarks
+
+```bash
+# Lossless MTP-auto with Qwen4 model-card thinking sampling
+./build/strix-qwen4 \
+  -m /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  -c 32768 -n 512 --mtp auto --think --temp 1.0 --top-p 0.95 --top-k 20 \
+  -p "Write a lock-free SPSC ring buffer in C++20."
+
+# Run full 5-workload real-world benchmark suite
+./bench/bench_realworld.sh ./build/strix-qwen4 /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+```
+
+---
+
+## License
+
+[MIT](LICENSE)

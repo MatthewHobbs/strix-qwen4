@@ -1,0 +1,331 @@
+You are an expert AMD ROCm / RDNA 3.5 (gfx1151) GPU systems engineer.
+Below is the zero-sync deduplicated decode/verify MoE implementation (`src/kernels/moe_fused.hip`, lines 436-755) from a bare-metal Qwen4-35B-A3B inference engine.
+
+```cpp
+// ============================================================================
+// 3. Zero-Sync Deduplicated Decode / MTP Verify MoE (M <= 8)
+//    - M == 1 skips dedup table build completely!
+//    - Pass 1 FUSES Gate + Up + SiLU*Mul + Direct ActQ8 Quantize (ZERO inter_f32!)
+// ============================================================================
+struct MoeDedupTable {
+    int32_t n_uniq;
+    int32_t exp_id[64];
+    int32_t tok_cnt[64];
+    int32_t tok_ids[64][8];
+    int32_t inter_rows[64][8];
+    float   weights[64][8];
+};
+
+static MoeDedupTable* get_dedup_table() {
+    static MoeDedupTable* ptr = nullptr;
+    if (!ptr) (void)hipMalloc(&ptr, sizeof(MoeDedupTable));
+    return ptr;
+}
+
+__global__ void moe_build_dedup_kernel(
+    const int32_t* __restrict__ topk_ids,
+    const float*   __restrict__ topk_weights,
+    MoeDedupTable* __restrict__ tbl,
+    int32_t M, int32_t top_k)
+{
+    if (threadIdx.x != 0) return;
+    int32_t n_u = 0;
+    for (int32_t m = 0; m < M; ++m) {
+        for (int32_t s = 0; s < top_k; ++s) {
+            int32_t e = topk_ids[m * top_k + s];
+            float   w = topk_weights[m * top_k + s];
+            int32_t found = -1;
+            for (int32_t u = 0; u < n_u; ++u) {
+                if (tbl->exp_id[u] == e) { found = u; break; }
+            }
+            if (found < 0) {
+                found = n_u++;
+                tbl->exp_id[found]  = e;
+                tbl->tok_cnt[found] = 0;
+            }
+            int32_t c = tbl->tok_cnt[found]++;
+            tbl->tok_ids[found][c]    = m;
+            tbl->inter_rows[found][c] = m * (top_k + 1) + s;
+            tbl->weights[found][c]    = w;
+        }
+    }
+    tbl->n_uniq = n_u;
+}
+
+// Ultra-Fused Pass 1: Gate + Up + SiLU*Mul + Direct ActQ8 Quantize!
+// Grid: (I/32 = 16, M*top_k + 1), Block: 256 (8 Wave32s)
+// Eliminates inter_f32 global traffic AND 40 launch_quantize_act_q8 launches!
+template <WeightFormat FMT_R, WeightFormat FMT_S, int MAX_T>
+__global__ void moe_dedup_gate_up_silu_q8_kernel(
+    const uint8_t* g_qs, const uint8_t* g_qh, const uint8_t* g_sc, size_t g_sqs, size_t g_sqh, size_t g_ssc,
+    const uint8_t* u_qs, const uint8_t* u_qh, const uint8_t* u_sc, size_t u_sqs, size_t u_sqh, size_t u_ssc,
+    const uint8_t* sg_qs, const uint8_t* sg_qh, const uint8_t* sg_sc,
+    const uint8_t* su_qs, const uint8_t* su_qh, const uint8_t* su_sc,
+    const uint4*   __restrict__ x_u4,
+    const __half*  __restrict__ x_d,
+    const __half2* __restrict__ x_s,
+    const int32_t* __restrict__ topk_ids, // used directly when MAX_T == 1!
+    const MoeDedupTable* __restrict__ tbl,
+    int8_t*        __restrict__ out_qs,
+    __half*        __restrict__ out_d,
+    __half2*       __restrict__ out_sum16,
+    int32_t M, int32_t H, int32_t I, int32_t top_k)
+{
+    const int32_t g_out = blockIdx.x;
+    const int32_t slot  = blockIdx.y;
+    const int32_t wid   = threadIdx.x >> 5;
+    const int32_t lane  = threadIdx.x & 31;
+
+    int32_t n_toks = 1;
+    int32_t exp_id = 0;
+    int32_t tlist[MAX_T];
+    int32_t dlist[MAX_T];
+
+    if constexpr (MAX_T == 1) {
+        tlist[0] = 0;
+        if (slot == 0) {
+            dlist[0] = top_k;
+        } else {
+            int32_t s = slot - 1;
+            if (s >= top_k) return;
+            exp_id   = topk_ids[s];
+            dlist[0] = s;
+        }
+    } else {
+        if (slot == 0) {
+            n_toks = M;
+            for (int32_t m = 0; m < M; ++m) { tlist[m] = m; dlist[m] = m * (top_k + 1) + top_k; }
+        } else {
+            int32_t u = slot - 1;
+            if (u >= tbl->n_uniq) return;
+            exp_id = tbl->exp_id[u];
+            n_toks = tbl->tok_cnt[u];
+            for (int32_t t = 0; t < n_toks; ++t) {
+                tlist[t] = tbl->tok_ids[u][t];
+                dlist[t] = tbl->inter_rows[u][t];
+            }
+        }
+    }
+
+    __shared__ float s_val[MAX_T][32];
+
+    #pragma unroll
+    for (int32_t iter = 0; iter < 4; ++iter) {
+        int32_t d_local = iter * 8 + wid;
+        int32_t row     = (g_out << 5) + d_local;
+        float g_acc[MAX_T], u_acc[MAX_T];
+        if (slot == 0) {
+            dot_row_g1_multi<FMT_S, MAX_T>(sg_qs, sg_qh, sg_sc, 0, 0, 0, 0, row, H, x_u4, x_d, x_s, tlist, n_toks, g_acc, lane);
+            dot_row_g1_multi<FMT_S, MAX_T>(su_qs, su_qh, su_sc, 0, 0, 0, 0, row, H, x_u4, x_d, x_s, tlist, n_toks, u_acc, lane);
+        } else {
+            dot_row_g1_multi<FMT_R, MAX_T>(g_qs, g_qh, g_sc, g_sqs, g_sqh, g_ssc, exp_id, row, H, x_u4, x_d, x_s, tlist, n_toks, g_acc, lane);
+            dot_row_g1_multi<FMT_R, MAX_T>(u_qs, u_qh, u_sc, u_sqs, u_sqh, u_ssc, exp_id, row, H, x_u4, x_d, x_s, tlist, n_toks, u_acc, lane);
+        }
+        if (lane == 0) {
+            for (int32_t t = 0; t < n_toks; ++t) {
+                s_val[t][d_local] = moe_silu(g_acc[t]) * u_acc[t];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (wid < n_toks) {
+        float v     = s_val[wid][lane];
+        float amax  = moe_w32_max(fabsf(v));
+        float sc    = amax * (1.0f / 127.0f);
+        float inv_d = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+        int32_t q   = max(-127, min(127, __float2int_rn(v * inv_d)));
+
+        int32_t g_abs = dlist[wid] * (I >> 5) + g_out;
+        out_qs[(g_abs << 5) + lane] = (int8_t)q;
+        float s16  = moe_h16_sum(v);
+        float s_hi = __shfl(s16, 16, 32);
+        if (lane == 0) {
+            out_d[g_abs]     = __float2half(sc);
+            out_sum16[g_abs] = __floats2half2_rn(s16, s_hi);
+        }
+    }
+}
+
+template <WeightFormat FMT_R, WeightFormat FMT_S>
+__global__ void moe_decode_down_m1_kernel(
+    const uint8_t* d_qs, const uint8_t* d_qh, const uint8_t* d_sc, size_t d_sqs, size_t d_sqh, size_t d_ssc,
+    const uint8_t* sd_qs, const uint8_t* sd_qh, const uint8_t* sd_sc,
+    const uint4*   __restrict__ inter_u4,
+    const __half*  __restrict__ inter_d,
+    const __half2* __restrict__ inter_s,
+    const int32_t* __restrict__ topk_ids,
+    const float*   __restrict__ topk_weights,
+    const float*   __restrict__ shexp_gate,
+    float*         __restrict__ out_f32,
+    int32_t H, int32_t top_k)
+{
+    int32_t wid  = threadIdx.x >> 5;
+    int32_t lane = threadIdx.x & 31;
+    int32_t row  = blockIdx.x * 8 + wid;
+    if (row >= H) return;
+
+    float total = 0.0f;
+    for (int32_t s = 0; s < top_k; ++s) {
+        int32_t exp_id = topk_ids[s];
+        int32_t rlist[1] = { s };
+        float acc[1];
+        dot_row_k512_multi<FMT_R, 1>(d_qs, d_qh, d_sc, d_sqs, d_sqh, d_ssc, exp_id, row, inter_u4, inter_d, inter_s, rlist, 1, acc, lane);
+        total = fmaf(topk_weights[s], acc[0], total);
+    }
+    int32_t sh_r[1] = { top_k };
+    float sacc[1];
+    dot_row_k512_multi<FMT_S, 1>(sd_qs, sd_qh, sd_sc, 0, 0, 0, 0, row, inter_u4, inter_d, inter_s, sh_r, 1, sacc, lane);
+    total = fmaf(shexp_gate[0], sacc[0], total);
+
+    if (lane == 0) out_f32[row] = total;
+}
+
+template <WeightFormat FMT_R, WeightFormat FMT_S>
+__global__ void moe_dedup_down_scatter_kernel(
+    const uint8_t* d_qs, const uint8_t* d_qh, const uint8_t* d_sc, size_t d_sqs, size_t d_sqh, size_t d_ssc,
+    const uint8_t* sd_qs, const uint8_t* sd_qh, const uint8_t* sd_sc,
+    const uint4*   __restrict__ inter_u4,
+    const __half*  __restrict__ inter_d,
+    const __half2* __restrict__ inter_s,
+    const MoeDedupTable* __restrict__ tbl,
+    const float*   __restrict__ shexp_gate,
+    float*         __restrict__ out_f32,
+    int32_t M, int32_t H, int32_t top_k)
+{
+    int32_t wid  = threadIdx.x >> 5;
+    int32_t lane = threadIdx.x & 31;
+    int32_t row  = blockIdx.x * 8 + wid;
+    int32_t slot = blockIdx.y;
+    if (row >= H) return;
+
+    float acc[8];
+    if (slot == 0) {
+        int32_t rlist[8];
+        for (int32_t m = 0; m < M; ++m) rlist[m] = m * (top_k + 1) + top_k;
+        dot_row_k512_multi<FMT_S, 8>(sd_qs, sd_qh, sd_sc, 0, 0, 0, 0, row, inter_u4, inter_d, inter_s, rlist, M, acc, lane);
+        if (lane == 0) {
+            for (int32_t m = 0; m < M; ++m) {
+                atomicAdd(&out_f32[(size_t)m * H + row], shexp_gate[m] * acc[m]);
+            }
+        }
+        return;
+    }
+
+    int32_t u = slot - 1;
+    if (u >= tbl->n_uniq) return;
+    int32_t exp_id = tbl->exp_id[u];
+    int32_t n_toks = tbl->tok_cnt[u];
+    int32_t rlist[8];
+    for (int32_t t = 0; t < n_toks; ++t) rlist[t] = tbl->inter_rows[u][t];
+    dot_row_k512_multi<FMT_R, 8>(d_qs, d_qh, d_sc, d_sqs, d_sqh, d_ssc, exp_id, row, inter_u4, inter_d, inter_s, rlist, n_toks, acc, lane);
+    if (lane == 0) {
+        for (int32_t t = 0; t < n_toks; ++t) {
+            int32_t m = tbl->tok_ids[u][t];
+            atomicAdd(&out_f32[(size_t)m * H + row], tbl->weights[u][t] * acc[t]);
+        }
+    }
+}
+
+#define LAUNCH_DEDUP_GU_Q8(FR, FS, MT) \
+    hipLaunchKernelGGL((moe_dedup_gate_up_silu_q8_kernel<FR, FS, MT>), \
+        dim3(I >> 5, M * top_k + 1), dim3(256), 0, stream, \
+        (const uint8_t*)gate_exps.qs, (const uint8_t*)gate_exps.qh, (const uint8_t*)gate_exps.scales, \
+        gate_exps.stride_qs, gate_exps.stride_qh, gate_exps.stride_scales, \
+        (const uint8_t*)up_exps.qs, (const uint8_t*)up_exps.qh, (const uint8_t*)up_exps.scales, \
+        up_exps.stride_qs, up_exps.stride_qh, up_exps.stride_scales, \
+        (const uint8_t*)gate_shexp.qs, (const uint8_t*)gate_shexp.qh, (const uint8_t*)gate_shexp.scales, \
+        (const uint8_t*)up_shexp.qs, (const uint8_t*)up_shexp.qh, (const uint8_t*)up_shexp.scales, \
+        reinterpret_cast<const uint4*>(X_q8.qs), reinterpret_cast<const __half*>(X_q8.d), \
+        reinterpret_cast<const __half2*>(X_q8.sum16), topk_ids, tbl, \
+        inter_q8.qs, reinterpret_cast<__half*>(inter_q8.d), reinterpret_cast<__half2*>(inter_q8.sum16), \
+        M, H, I, top_k)
+
+#define LAUNCH_DN_M1(FR, FS) \
+    hipLaunchKernelGGL((moe_decode_down_m1_kernel<FR, FS>), \
+        dim3((H + 7) / 8), dim3(256), 0, stream, \
+        (const uint8_t*)down_exps.qs, (const uint8_t*)down_exps.qh, (const uint8_t*)down_exps.scales, \
+        down_exps.stride_qs, down_exps.stride_qh, down_exps.stride_scales, \
+        (const uint8_t*)down_shexp.qs, (const uint8_t*)down_shexp.qh, (const uint8_t*)down_shexp.scales, \
+        reinterpret_cast<const uint4*>(inter_q8.qs), reinterpret_cast<const __half*>(inter_q8.d), \
+        reinterpret_cast<const __half2*>(inter_q8.sum16), topk_ids, topk_weights, shexp_gate, out_f32, H, top_k)
+
+#define LAUNCH_DEDUP_DN(FR, FS) \
+    hipLaunchKernelGGL((moe_dedup_down_scatter_kernel<FR, FS>), \
+        dim3((H + 7) / 8, M * top_k + 1), dim3(256), 0, stream, \
+        (const uint8_t*)down_exps.qs, (const uint8_t*)down_exps.qh, (const uint8_t*)down_exps.scales, \
+        down_exps.stride_qs, down_exps.stride_qh, down_exps.stride_scales, \
+        (const uint8_t*)down_shexp.qs, (const uint8_t*)down_shexp.qh, (const uint8_t*)down_shexp.scales, \
+        reinterpret_cast<const uint4*>(inter_q8.qs), reinterpret_cast<const __half*>(inter_q8.d), \
+        reinterpret_cast<const __half2*>(inter_q8.sum16), tbl, shexp_gate, out_f32, M, H, top_k)
+
+template <typename Fn>
+static void dispatch_moe_fmt_pair(WeightFormat fr, WeightFormat fs, Fn&& fn) {
+    auto dispatch_s = [&](auto fr_tag) {
+        switch (fs) {
+            case WeightFormat::SQ4A_G32: fn(fr_tag, std::integral_constant<WeightFormat, WeightFormat::SQ4A_G32>{}); break;
+            case WeightFormat::SQ5A_G32: fn(fr_tag, std::integral_constant<WeightFormat, WeightFormat::SQ5A_G32>{}); break;
+            case WeightFormat::SQ6_G16:  fn(fr_tag, std::integral_constant<WeightFormat, WeightFormat::SQ6_G16>{});  break;
+            default:                     fn(fr_tag, std::integral_constant<WeightFormat, WeightFormat::SQ8_G32>{});  break;
+        }
+    };
+    switch (fr) {
+        case WeightFormat::SQ4A_G32: dispatch_s(std::integral_constant<WeightFormat, WeightFormat::SQ4A_G32>{}); break;
+        case WeightFormat::SQ5A_G32: dispatch_s(std::integral_constant<WeightFormat, WeightFormat::SQ5A_G32>{}); break;
+        case WeightFormat::SQ6_G16:  dispatch_s(std::integral_constant<WeightFormat, WeightFormat::SQ6_G16>{});  break;
+        default:                     dispatch_s(std::integral_constant<WeightFormat, WeightFormat::SQ8_G32>{});  break;
+    }
+}
+
+void launch_moe_decode_fused(
+    const ActQ8& X_q8, const float* X_f32,
+    const WeightMatrix& gate_exps, const WeightMatrix& up_exps, const WeightMatrix& down_exps,
+    const WeightMatrix& gate_shexp, const WeightMatrix& up_shexp, const WeightMatrix& down_shexp,
+    const int32_t* topk_ids, const float* topk_weights, const float* shexp_gate,
+    float* inter_f32, ActQ8 inter_q8, float* out_f32,
+    int32_t M, int32_t top_k, hipStream_t stream)
+{
+    (void)X_f32;
+    (void)inter_f32;
+    const int32_t H = gate_exps.K;
+    const int32_t I = gate_exps.N;
+
+    MoeDedupTable* tbl = get_dedup_table();
+    if (M > 1) {
+        hipLaunchKernelGGL(moe_build_dedup_kernel, dim3(1), dim3(32), 0, stream, topk_ids, topk_weights, tbl, M, top_k);
+    }
+
+    // Pass 1: Fused Gate + Up + SiLU*Mul + Direct ActQ8 Quantize (supports ALL 4x4 routed x shared formats!)
+    dispatch_moe_fmt_pair(gate_exps.fmt, gate_shexp.fmt, [&](auto fr_tag, auto fs_tag) {
+        constexpr WeightFormat FR = decltype(fr_tag)::value;
+        constexpr WeightFormat FS = decltype(fs_tag)::value;
+        if (M == 1) LAUNCH_DEDUP_GU_Q8(FR, FS, 1);
+        else        LAUNCH_DEDUP_GU_Q8(FR, FS, 8);
+    });
+
+    // Pass 2: Down Projection + Weighted Sum
+    if (M == 1) {
+        dispatch_moe_fmt_pair(down_exps.fmt, down_shexp.fmt, [&](auto fr_tag, auto fs_tag) {
+            constexpr WeightFormat FR = decltype(fr_tag)::value;
+            constexpr WeightFormat FS = decltype(fs_tag)::value;
+            LAUNCH_DN_M1(FR, FS);
+        });
+    } else {
+        (void)hipMemsetAsync(out_f32, 0, (size_t)M * H * sizeof(float), stream);
+        dispatch_moe_fmt_pair(down_exps.fmt, down_shexp.fmt, [&](auto fr_tag, auto fs_tag) {
+            constexpr WeightFormat FR = decltype(fr_tag)::value;
+            constexpr WeightFormat FS = decltype(fs_tag)::value;
+            LAUNCH_DEDUP_DN(FR, FS);
+        });
+    }
+}
+
+// ============================================================================
+// 4. 100% GPU-Native Zero-Sync Grouped MoE Prefill (3 Launches/Layer vs 1,280!)
+
+```
+
+Tasks:
+1. Explain the exact role of `MoeDedupTable` and how `moe_build_dedup_kernel` maps `(m, s)` pairs to unique experts.
+2. Identify one concrete performance risk in `moe_build_dedup_kernel` if `M` grows beyond 8, and write a concise refactored C++/HIP snippet for warp-parallel deduplication.
+Keep your response tightly structured and technical.

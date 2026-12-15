@@ -1,0 +1,1 @@
+Output a JSON array of 12 objects representing the months of the year, each with keys "number" (1-12), "name", "abbreviation", "days" (non-leap year), and "season" (Northern Hemisphere). Output ONLY valid JSON with no markdown fences.

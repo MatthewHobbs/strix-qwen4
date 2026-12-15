@@ -1,0 +1,1 @@
+Write a clean, high-performance C++20 lock-free single-producer single-consumer (SPSC) ring buffer with cache-line padding and acquire/release memory ordering, plus a concise explanation of why acquire/release suffices instead of seq_cst.

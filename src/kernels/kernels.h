@@ -1,0 +1,332 @@
+#pragma once
+
+#include "core/types.h"
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+
+namespace strix {
+
+// ============================================================================
+// 1. Activation Quantization, RMSNorm, Argmax (quant_act.hip)
+// ============================================================================
+void launch_quantize_act_q8(
+    const float* x, ActQ8 out, int32_t M, int32_t K, hipStream_t stream);
+
+void launch_rmsnorm(
+    const float* x, const float* w, float* out,
+    int32_t M, int32_t D, int32_t group_size, float eps, hipStream_t stream);
+
+void launch_rmsnorm_q8(
+    const float* x, const float* w, float* out_f32, ActQ8 out_q8,
+    int32_t M, int32_t D, int32_t group_size, float eps, hipStream_t stream);
+
+void launch_argmax_batch(
+    const float* logits, int32_t* out_ids, float* scratch_vals, int32_t* scratch_ids,
+    int32_t M, int32_t V, hipStream_t stream, const int32_t* row_ids = nullptr,
+    float* out_probs = nullptr);
+
+// Exact 2-stage GPU Top-K logit extractor (1 <= K <= 64, single global pass over [M, V]!)
+// Fuses presence_penalty + repetition_penalty (with exact per-row verify_batch awareness!).
+constexpr int32_t TOPK_MAX_K = 64;
+constexpr int32_t TOPK_STAGE1_BLOCKS = 64;
+
+void launch_topk_logits_batch(
+    const float* logits,
+    float* out_vals, int32_t* out_ids,
+    float* scratch_vals, int32_t* scratch_ids,
+    int32_t M, int32_t V, int32_t K,
+    hipStream_t stream,
+    const int32_t* row_ids = nullptr,
+    const uint8_t* seen_mask = nullptr,
+    const int32_t* batch_tokens = nullptr,
+    int32_t n_batch_prefix = 0,
+    float presence_penalty = 0.0f,
+    float repetition_penalty = 1.0f);
+
+// ============================================================================
+// 2. Hardware-Native Linear Dispatch: v_dot4 GEMV (M<=8) & v_wmma_i8 GEMM (M>=16)
+// ============================================================================
+// Computes Y[M, N] = X[M, K] @ W[N, K]^T (using ActQ8 for SQ* or float X for F16/F32)
+void launch_gemv_dot4(
+    const WeightMatrix& W, const ActQ8& X_q8, const float* X_f32,
+    float* Y, int32_t M, hipStream_t stream,
+    int32_t expert_idx = 0, float scale_out = 1.0f, bool accumulate = false);
+
+// Indexed subset GEMV for lossless hot+context draft vocabulary (reads W[row_ids[0..V_sub-1], :])
+void launch_gemv_dot4_indexed(
+    const WeightMatrix& W, const ActQ8& X_q8,
+    const int32_t* row_ids, int32_t V_sub,
+    float* Y, int32_t M, hipStream_t stream);
+
+void launch_gemm_wmma(
+    const WeightMatrix& W, const ActQ8& X_q8, const float* X_f32,
+    float* Y, int32_t M, hipStream_t stream,
+    int32_t expert_idx = 0, float scale_out = 1.0f, bool accumulate = false);
+
+// Smart dispatcher: selects v_dot4 GEMV (M<=12) or v_wmma_i8 GEMM (M>12)
+inline void launch_linear(
+    const WeightMatrix& W, const ActQ8& X_q8, const float* X_f32,
+    float* Y, int32_t M, hipStream_t stream,
+    int32_t expert_idx = 0, float scale_out = 1.0f, bool accumulate = false)
+{
+    if (M <= 12 || W.fmt == WeightFormat::F32) {
+        launch_gemv_dot4(W, X_q8, X_f32, Y, M, stream, expert_idx, scale_out, accumulate);
+    } else {
+        launch_gemm_wmma(W, X_q8, X_f32, Y, M, stream, expert_idx, scale_out, accumulate);
+    }
+}
+
+// ============================================================================
+// 3. Fused Hyper-Connections (4-Stream Gated Residual) & MTP Input Prep
+// ============================================================================
+void launch_hc_init(
+    const float* emb, float* res_hc, int32_t M, int32_t H, int32_t hc_count, hipStream_t stream);
+
+void launch_hc_split_silu_q8(
+    const float* lo_inject, float* inject_scaled, ActQ8 lo_q8,
+    int32_t M, int32_t hc_lowrank, int32_t hc_count, bool has_inject, hipStream_t stream);
+
+void launch_hc_gate_collapse_q8(
+    const float* xn, const float* gate, float* mixed_f32, ActQ8 mixed_q8,
+    int32_t M, int32_t H, int32_t hc_count, hipStream_t stream);
+
+// Fused HC_UP GEMV (K=256->8192) + sigmoid(gate)*xn + 4-stream mean collapse + ActQ8 (M <= 8)
+// Fused HC_DOWN_INJECT (WPR=4, channel-swizzled) + Split + SiLU + Inject + ActQ8 in ONE kernel!
+bool launch_hc_down_split_silu_q8(
+    const WeightMatrix& w_down, ActQ8 xn_q8, float* lo_inject_scratch,
+    float* inject_scaled, ActQ8 lo_q8,
+    int32_t M, int32_t hc_lowrank, int32_t hc_count, bool has_inject, hipStream_t stream);
+
+// Eliminates buf_gate_hc_ global traffic AND 80+ kernel launches per decode pass!
+bool launch_hc_up_collapse_q8(
+    const WeightMatrix& w_up, ActQ8 lo_q8, const float* xn,
+    float* mixed_f32, ActQ8 mixed_q8,
+    int32_t M, int32_t H, int32_t hc_count, hipStream_t stream);
+
+void launch_hc_combine(
+    float* res_hc, const float* sublayer_out, const float* inject_scaled,
+    int32_t M, int32_t H, int32_t hc_count, hipStream_t stream);
+
+// Fused HC Combine + Next Grouped RMSNorm + ActQ8 (eliminates 79 launches & 79 res_hc round-trips!)
+void launch_hc_combine_rmsnorm_q8(
+    float* res_hc, const float* sublayer_out, const float* inject_scaled,
+    const float* next_norm_w, float* xn_f32, ActQ8 xn_q8,
+    int32_t M, int32_t H, int32_t hc_count, float eps, hipStream_t stream);
+
+void launch_mtp_eh_prep(
+    const float* tok_emb, const float* h_4stream,
+    const float* enorm_w, const float* hnorm_w,
+    float* eh_cat_f32, ActQ8 eh_cat_q8,
+    int32_t M, int32_t H, int32_t hc_count, float eps, hipStream_t stream);
+
+// ============================================================================
+// 4. Fused Multi-Token Register-Resident Gated DeltaNet
+// ============================================================================
+void launch_gdn_pre_conv_norm(
+    const float* qkvz,          // [M, 12288] (first 8192 = qkv, last 4096 = z)
+    const float* ba,            // [M, 64]    (first 32 = beta, last 32 = alpha)
+    const float* conv_w,        // [8192, 4]  (GGUF layout [4, 8192] -> channel-major)
+    const float* ssm_a,         // [32]       (-exp(A_log))
+    const float* dt_bias,       // [32]
+    const float* conv_state_in, // [8192, 3]  (3 previous tokens per channel)
+    float* conv_state_out,      // [8192, 3]
+    float* q_out,               // [M, 16, 128] (L2-normed & scaled by 1/sqrt(128))
+    float* k_out,               // [M, 16, 128] (L2-normed)
+    float* v_out,               // [M, 32, 128]
+    float* z_out,               // [M, 32, 128]
+    float* beta_out,            // [M, 32]
+    float* decay_out,           // [M, 32] (exp(g))
+    int32_t M, int32_t n_k_heads, int32_t n_v_heads, int32_t head_dim,
+    float eps, hipStream_t stream);
+
+void launch_gdn_recurrence_fused(
+    const float* q,             // [M, 16, 128]
+    const float* k,             // [M, 16, 128]
+    const float* v,             // [M, 32, 128]
+    const float* z,             // [M, 32, 128]
+    const float* beta,          // [M, 32]
+    const float* decay,         // [M, 32]
+    const float* ssm_norm_w,    // [128]
+    const float* state_in,      // [32, 8, 2, 64, 16] (register-coalesced layout)
+    float* state_out,           // [32, 8, 2, 64, 16] (may alias state_in)
+    float* out_f32,             // [M, 4096]
+    int32_t M, int32_t n_k_heads, int32_t n_v_heads, int32_t head_dim,
+    float eps, hipStream_t stream,
+    const ActQ8* out_q8 = nullptr);
+
+// Fast state-only replay for MTP partial acceptance rollback (a < K+1)
+void launch_gdn_state_replay(
+    const float* k, const float* v, const float* beta, const float* decay,
+    float* state_inout, int32_t n_accept, int32_t n_k_heads, int32_t n_v_heads, int32_t head_dim,
+    hipStream_t stream);
+
+// Fast conv1d state rewind for MTP partial acceptance (writes exact last 3 raw qkv rows)
+void launch_conv_state_rewind(
+    const float* qkvz_batch, const float* prev_conv_state, float* new_conv_state,
+    int32_t n_accept, int32_t channels, int32_t qkvz_stride, int32_t hist_len,
+    hipStream_t stream);
+
+// ============================================================================
+// 5. Qwen Sparse Attention (QSA) + Incremental Block-Pooled Indexer
+// ============================================================================
+void launch_qsa_prep_and_pool(
+    const float* q_gate,       // [M, 16 * 512] interleaved [q(256) | gate(256)] per head
+    const float* k_in,         // [M, 2 * 256]
+    const float* v_in,         // [M, 2 * 256]
+    const float* idx_q_in,     // [M, 4 * 128]
+    const float* idx_k_in,     // [M, 128]
+    const float* q_norm_w,     // [256]
+    const float* k_norm_w,     // [256]
+    const float* idx_q_norm_w, // [128]
+    const float* idx_k_norm_w, // [128]
+    float*  q_out,             // [M, 16, 256]
+    float*  gate_out,          // [M, 16, 256]
+    __half* k_cache,           // [max_ctx, 2, 256]
+    __half* v_cache,           // [max_ctx, 2, 256]
+    float*  idx_q_out,         // [M, 4, 128]
+    __half* idx_k_raw_cache,   // [max_ctx, 128]
+    __half* idx_k_pool_cache,  // [max_ctx / 4, 128]
+    int32_t start_pos, int32_t M,
+    int32_t num_q_heads, int32_t num_kv_heads, int32_t head_dim, int32_t rope_dim,
+    int32_t idx_n_heads, int32_t idx_head_dim, int32_t compress_ratio,
+    float rope_theta, float eps, hipStream_t stream,
+    const int32_t* start_pos_dev = nullptr);
+
+void launch_qsa_indexer_select(
+    const float*  idx_q,           // [M, 4, 128]
+    const __half* idx_k_pool_cache,// [max_blocks, 128]
+    float*        block_scores,    // [M, max_blocks] scratch
+    int32_t*      selected_blocks, // [M, 512] output top block ids
+    int32_t*      num_selected,    // [M] count of selected blocks
+    int32_t start_pos, int32_t M, int32_t idx_n_heads, int32_t idx_head_dim,
+    int32_t compress_ratio, int32_t block_topk, hipStream_t stream);
+
+void launch_qsa_flash_attn_gated(
+    const float*   q,               // [M, 16, 256]
+    const float*   gate,            // [M, 16, 256]
+    const __half*  k_cache,         // [max_ctx, 2, 256]
+    const __half*  v_cache,         // [max_ctx, 2, 256]
+    const int32_t* selected_blocks, // [M, 512] (ignored if use_sparse == false)
+    const int32_t* num_selected,    // [M]
+    float*         out,             // [M, 4096]
+    int32_t start_pos, int32_t M,
+    int32_t num_q_heads, int32_t num_kv_heads, int32_t head_dim,
+    int32_t compress_ratio, int32_t block_topk, bool use_sparse, hipStream_t stream,
+    const int32_t* start_pos_dev = nullptr);
+
+// ============================================================================
+// 6. Fused MoE Router + Top-8 Routed Experts + Sigmoid-Gated Shared Expert
+// ============================================================================
+void launch_moe_router_topk(
+    const float*  x,               // [M, 2048]
+    const WeightMatrix& router_w,  // [256, 2048] F16/F32
+    const float*  shexp_gate_w,    // [2048] F32
+    int32_t*      topk_ids,        // [M, 8]
+    float*        topk_weights,    // [M, 8]
+    float*        shexp_gate_out,  // [M] (already sigmoided!)
+    int32_t M, int32_t H, int32_t num_experts, int32_t top_k, hipStream_t stream);
+
+void launch_moe_decode_fused(
+    const ActQ8& X_q8,
+    const float* X_f32,
+    const WeightMatrix& gate_exps,
+    const WeightMatrix& up_exps,
+    const WeightMatrix& down_exps,
+    const WeightMatrix& gate_shexp,
+    const WeightMatrix& up_shexp,
+    const WeightMatrix& down_shexp,
+    const int32_t* topk_ids,       // [M, 8]
+    const float*   topk_weights,   // [M, 8]
+    const float*   shexp_gate,     // [M]
+    float*         inter_f32,      // scratch [M * 9, 512]
+    ActQ8          inter_q8,       // scratch [M * 9, 512]
+    float*         out_f32,        // [M, 2048]
+    int32_t M, int32_t top_k, hipStream_t stream,
+    bool dedup_ready = false);
+
+void launch_moe_prefill_grouped(
+    const ActQ8&   X_q8,           // [M, 2048] already quantized by HC mix!
+    const float*   X_f32,          // [M, 2048]
+    const WeightMatrix& gate_exps,
+    const WeightMatrix& up_exps,
+    const WeightMatrix& down_exps,
+    const WeightMatrix& gate_shexp,
+    const WeightMatrix& up_shexp,
+    const WeightMatrix& down_shexp,
+    const int32_t* topk_ids_dev,   // [M, 8] GPU device pointer (ZERO host sync!)
+    const float*   topk_w_dev,     // [M, 8] GPU device pointer
+    const float*   shexp_gate,     // [M] device
+    float*         scratch_buf,    // scratch for shared expert gate/up
+    ActQ8          scratch_q8_inter,
+    float*         out_f32,        // [M, 2048]
+    int32_t M, int32_t top_k, int32_t num_experts, hipStream_t stream);
+
+// ============================================================================
+// 7. Per-Layer N-Gram Embedding (PLE / Engram) Gate + Dilated Causal Conv1D
+// ============================================================================
+void launch_ple_gate_and_conv(
+    float*       res_hc,          // [M, 8192] in/out (adds gated + silu(conv))
+    const float* ple_key_in,      // [M, 8192]
+    const float* ple_val_in,      // [M, 2048]
+    const float* norm_key_w,      // [8192]
+    const float* norm_query_w,    // [8192]
+    const float* norm_conv_w,     // [8192]
+    const float* conv_w,          // [8192, 4] (GGUF [4, 8192] channel-major)
+    const float* conv_state_in,   // [8192, 9] (hist = (4-1)*3 = 9)
+    float*       conv_state_out,  // [8192, 9]
+    float*       normed_hist_tmp, // [M, 8192] scratch for causal dilated conv
+    int32_t M, int32_t H, int32_t hc_count, int32_t kernel_size, int32_t dilation,
+    float eps, hipStream_t stream);
+
+// ============================================================================
+// 8. DFlash2 Block-Diffusion Speculative Drafter Kernels (dflash2.hip)
+// ============================================================================
+void launch_dflash2_pack_tap(
+    const float* src, float* dst,
+    int32_t M, int32_t H, int32_t n_taps, int32_t tap_idx, hipStream_t stream);
+
+void launch_dflash2_grouped_conv_in(
+    const float* x_norm, const float* delta, const float* base_kernel,
+    float* out_f32, ActQ8 out_q8,
+    int32_t B, int32_t H, int32_t group_size, hipStream_t stream);
+
+void launch_dflash2_grouped_conv_add(
+    const float* sub_out, const float* delta, const float* base_kernel,
+    float* x_inout, int32_t B, int32_t H, int32_t group_size, hipStream_t stream);
+
+void launch_dflash2_kv_commit_prep(
+    const float* k_in, const float* v_in, const float* k_norm_w,
+    __half* k_ring, __half* v_ring,
+    int32_t start_pos, int32_t M, int32_t n_kv, int32_t ring_cap,
+    float rope_theta, float eps, hipStream_t stream);
+
+void launch_dflash2_qkv_prep(
+    const float* q_in, const float* k_in, const float* v_in,
+    const float* q_norm_w, const float* k_norm_w,
+    float* q_out, __half* k_ring, __half* v_ring,
+    int32_t start_pos, int32_t B, int32_t n_q, int32_t n_kv, int32_t ring_cap,
+    float rope_theta, float eps, hipStream_t stream);
+
+void launch_dflash2_window_attn(
+    const float* q, const __half* k_ring, const __half* v_ring, float* out,
+    int32_t start_pos, int32_t min_valid_pos, int32_t B,
+    int32_t n_q, int32_t n_kv, int32_t window, int32_t ring_cap, bool is_causal,
+    hipStream_t stream);
+
+void launch_dflash2_swiglu_q8(
+    const float* gate, const float* up, float* out_f32, ActQ8 out_q8,
+    int32_t B, int32_t I, hipStream_t stream);
+
+void launch_dflash2_topk(
+    const float* logits, float* chunk_vals, int32_t* chunk_ids,
+    float* top_vals, int32_t* top_ids,
+    int32_t D1, int32_t V, int32_t K, float output_multiplier, hipStream_t stream,
+    const int32_t* row_ids = nullptr);
+
+void launch_dflash2_selector_walk(
+    const int32_t* cand_ids, const float* unary_logits, const float* sel_h,
+    const uint16_t* pred_cb, const uint16_t* succ_cb,
+    int32_t anchor_tok, int32_t D1, int32_t K, int32_t R,
+    int32_t* draft_ids_out, hipStream_t stream);
+
+} // namespace strix

@@ -1,0 +1,113 @@
+================================================================================
+ strix-qwen4 Real-World & Long-Context Benchmark Suite (Ryzen AI Max+ 395)
+================================================================================
+
+>>> W1: Long-Context HIP Code Audit & Refactor (~6,605 input tokens, -c 16384, -n 220)
+  Raw (--mtp 0, lossless)      | Decode  : 12 tokens in 398.72 ms  (30.10 tok/s | 33.23 ms/tok) | hash=0x3182e419ae095ec9
+                               | Prefill : 6605 tokens in 7667.88 ms  (861.4 tok/s | TTFT = 7667.88 ms)
+  MTP-3 (lossless)             | Decode  : 219 tokens in 3858.09 ms  (56.76 tok/s | 17.62 ms/tok) | hash=0x7f01a4bd6056d3ad
+                               | Spec[mtp]: 82 steps | drafted=246, accepted=139 (56.5%) | mean len = 2.70 tok/step | draft=3.81 ms/step, verify=40.53 ms/step, commit=2.70 ms/step
+                               | Prefill : 6605 tokens in 8006.48 ms  (825.0 tok/s | TTFT = 8006.48 ms)
+  MTP-5 (lossless)             | Decode  : 219 tokens in 3572.83 ms  (61.30 tok/s | 16.31 ms/tok) | hash=0x273e40a80b884f7d
+                               | Spec[mtp]: 63 steps | drafted=315, accepted=160 (50.8%) | mean len = 3.54 tok/step | draft=7.69 ms/step, verify=46.04 ms/step, commit=2.98 ms/step
+                               | Prefill : 6605 tokens in 7994.16 ms  (826.2 tok/s | TTFT = 7994.16 ms)
+  DFlash2-incoai B=8 (lossl)   | Decode  : 11 tokens in 277.48 ms  (39.64 tok/s | 25.23 ms/tok) | hash=0x3a0714bdb2dec47d
+                               | Spec[dflash2]: 5 steps | drafted=35, accepted=6 (17.1%) | mean len = 2.20 tok/step | draft=4.27 ms/step, verify=50.78 ms/step, commit=0.23 ms/step
+                               | Prefill : 6605 tokens in 7691.11 ms  (858.8 tok/s | TTFT = 7691.11 ms)
+  DFlash2-RadixArk B=8 (lossl) | Decode  : 219 tokens in 5623.58 ms  (38.94 tok/s | 25.68 ms/tok) | hash=0xc0d44965acb10c82
+                               | Spec[dflash2]: 98 steps | drafted=686, accepted=123 (17.9%) | mean len = 2.26 tok/step | draft=4.27 ms/step, verify=52.83 ms/step, commit=0.26 ms/step
+                               | Prefill : 6605 tokens in 7695.67 ms  (858.3 tok/s | TTFT = 7695.67 ms)
+  MTP-3 (--turbo-w4)           | Decode  : 219 tokens in 3566.18 ms  (61.41 tok/s | 16.28 ms/tok) | hash=0x5a9578a3b9e03fc2
+                               | Spec[mtp]: 89 steps | drafted=267, accepted=133 (49.8%) | mean len = 2.49 tok/step | draft=3.63 ms/step, verify=33.73 ms/step, commit=2.72 ms/step
+                               | Prefill : 6605 tokens in 7415.70 ms  (890.7 tok/s | TTFT = 7415.70 ms)
+  DFlash2-incoai B=8 (turbo)   | Decode  : 219 tokens in 3887.89 ms  (56.33 tok/s | 17.75 ms/tok) | hash=0x9ded53feec309a77
+                               | Spec[dflash2]: 74 steps | drafted=518, accepted=146 (28.2%) | mean len = 2.97 tok/step | draft=4.33 ms/step, verify=47.96 ms/step, commit=0.25 ms/step
+                               | Prefill : 6605 tokens in 7099.36 ms  (930.4 tok/s | TTFT = 7099.36 ms)
+
+>>> W2: Long-Context Architecture Doc Needle Q&A (~9,288 input tokens, -c 16384, -n 220)
+  Raw (--mtp 0, lossless)      | Decode  : 219 tokens in 7221.18 ms  (30.33 tok/s | 32.97 ms/tok) | hash=0xcee9ad6d67db703b
+                               | Prefill : 9288 tokens in 11025.00 ms  (842.4 tok/s | TTFT = 11025.00 ms)
+  MTP-3 (lossless)             | Decode  : 219 tokens in 2989.64 ms  (73.25 tok/s | 13.65 ms/tok) | hash=0x32cf1b5aeaa84586
+                               | Spec[mtp]: 64 steps | drafted=192, accepted=155 (80.7%) | mean len = 3.42 tok/step | draft=3.81 ms/step, verify=40.53 ms/step, commit=2.38 ms/step
+                               | Prefill : 9288 tokens in 11501.88 ms  (807.5 tok/s | TTFT = 11501.88 ms)
+  MTP-5 (lossless)             | Decode  : 219 tokens in 2719.56 ms  (80.53 tok/s | 12.42 ms/tok) | hash=0x279a353e171e9280
+                               | Spec[mtp]: 48 steps | drafted=240, accepted=171 (71.2%) | mean len = 4.56 tok/step | draft=7.74 ms/step, verify=46.15 ms/step, commit=2.76 ms/step
+                               | Prefill : 9288 tokens in 11535.35 ms  (805.2 tok/s | TTFT = 11535.35 ms)
+  DFlash2-incoai B=8 (lossl)   | Decode  : 219 tokens in 3774.81 ms  (58.02 tok/s | 17.24 ms/tok) | hash=0x82e1efa85f7a6246
+                               | Spec[dflash2]: 65 steps | drafted=455, accepted=154 (33.8%) | mean len = 3.37 tok/step | draft=4.23 ms/step, verify=53.59 ms/step, commit=0.23 ms/step
+                               | Prefill : 9288 tokens in 11083.33 ms  (838.0 tok/s | TTFT = 11083.33 ms)
+  DFlash2-RadixArk B=8 (lossl) | Decode  : 219 tokens in 3141.60 ms  (69.71 tok/s | 14.35 ms/tok) | hash=0xd5b4ef2b9ee76585
+                               | Spec[dflash2]: 54 steps | drafted=378, accepted=166 (43.9%) | mean len = 4.07 tok/step | draft=4.19 ms/step, verify=53.72 ms/step, commit=0.24 ms/step
+                               | Prefill : 9288 tokens in 11053.61 ms  (840.3 tok/s | TTFT = 11053.61 ms)
+  MTP-3 (--turbo-w4)           | Decode  : 219 tokens in 2659.58 ms  (82.34 tok/s | 12.14 ms/tok) | hash=0x4a9aade943fd4665
+                               | Spec[mtp]: 66 steps | drafted=198, accepted=153 (77.3%) | mean len = 3.32 tok/step | draft=3.69 ms/step, verify=34.31 ms/step, commit=2.30 ms/step
+                               | Prefill : 9288 tokens in 10677.07 ms  (869.9 tok/s | TTFT = 10677.07 ms)
+  DFlash2-incoai B=8 (turbo)   | Decode  : 219 tokens in 3127.61 ms  (70.02 tok/s | 14.28 ms/tok) | hash=0x5d107caa20460660
+                               | Spec[dflash2]: 59 steps | drafted=413, accepted=160 (38.7%) | mean len = 3.71 tok/step | draft=4.20 ms/step, verify=48.56 ms/step, commit=0.23 ms/step
+                               | Prefill : 9288 tokens in 10236.04 ms  (907.4 tok/s | TTFT = 10236.04 ms)
+
+>>> W3: Chain-of-Thought Algorithmic Reasoning (--think, -n 384)
+  Raw (--mtp 0, lossless)      | Decode  : 383 tokens in 8998.99 ms  (42.56 tok/s | 23.50 ms/tok) | hash=0x27c63166cc885d29
+                               | Prefill : 116 tokens in 387.49 ms  (299.4 tok/s | TTFT = 387.49 ms)
+  MTP-3 (lossless)             | Decode  : 383 tokens in 5203.10 ms  (73.61 tok/s | 13.59 ms/tok) | hash=0x2faa4931b8ddad19
+                               | Spec[mtp]: 141 steps | drafted=423, accepted=242 (57.2%) | mean len = 2.72 tok/step | draft=1.88 ms/step, verify=33.03 ms/step, commit=1.99 ms/step
+                               | Prefill : 116 tokens in 404.17 ms  (287.0 tok/s | TTFT = 404.17 ms)
+  MTP-5 (lossless)             | Decode  : 383 tokens in 5606.08 ms  (68.32 tok/s | 14.64 ms/tok) | hash=0xb94677334a4c7dec
+                               | Spec[mtp]: 127 steps | drafted=635, accepted=256 (40.3%) | mean len = 3.02 tok/step | draft=3.76 ms/step, verify=38.07 ms/step, commit=2.31 ms/step
+                               | Prefill : 116 tokens in 407.99 ms  (284.3 tok/s | TTFT = 407.99 ms)
+  DFlash2-incoai B=8 (lossl)   | Decode  : 383 tokens in 6096.92 ms  (62.82 tok/s | 15.92 ms/tok) | hash=0x0c7e1c8e48b6f506
+                               | Spec[dflash2]: 125 steps | drafted=875, accepted=258 (29.5%) | mean len = 3.06 tok/step | draft=3.83 ms/step, verify=44.69 ms/step, commit=0.25 ms/step
+                               | Prefill : 116 tokens in 388.71 ms  (298.4 tok/s | TTFT = 388.71 ms)
+  DFlash2-RadixArk B=8 (lossl) | Decode  : 383 tokens in 6564.45 ms  (58.34 tok/s | 17.14 ms/tok) | hash=0xa8c5af72efa1efd4
+                               | Spec[dflash2]: 135 steps | drafted=945, accepted=250 (26.5%) | mean len = 2.85 tok/step | draft=3.78 ms/step, verify=44.60 ms/step, commit=0.23 ms/step
+                               | Prefill : 116 tokens in 391.34 ms  (296.4 tok/s | TTFT = 391.34 ms)
+  MTP-3 (--turbo-w4)           | Decode  : 383 tokens in 4404.58 ms  (86.95 tok/s | 11.50 ms/tok) | hash=0x0443a8964159088c
+                               | Spec[mtp]: 144 steps | drafted=432, accepted=240 (55.6%) | mean len = 2.67 tok/step | draft=1.77 ms/step, verify=26.91 ms/step, commit=1.90 ms/step
+                               | Prefill : 116 tokens in 366.20 ms  (316.8 tok/s | TTFT = 366.20 ms)
+  DFlash2-incoai B=8 (turbo)   | Decode  : 383 tokens in 3809.25 ms  (100.54 tok/s | 9.95 ms/tok) | hash=0x8eeaf062dbf39ca8
+                               | Spec[dflash2]: 85 steps | drafted=595, accepted=298 (50.1%) | mean len = 4.51 tok/step | draft=3.66 ms/step, verify=40.93 ms/step, commit=0.21 ms/step
+                               | Prefill : 116 tokens in 335.14 ms  (346.1 tok/s | TTFT = 335.14 ms)
+
+>>> W4: Practical C++20 Lock-Free SPSC Code Generation (-n 256)
+  Raw (--mtp 0, lossless)      | Decode  : 255 tokens in 5875.64 ms  (43.40 tok/s | 23.04 ms/tok) | hash=0xd2539d12d525e892
+                               | Prefill : 69 tokens in 351.15 ms  (196.5 tok/s | TTFT = 351.15 ms)
+  MTP-3 (lossless)             | Decode  : 255 tokens in 3558.42 ms  (71.66 tok/s | 13.95 ms/tok) | hash=0x7e108b2d616f1258
+                               | Spec[mtp]: 98 steps | drafted=294, accepted=158 (53.7%) | mean len = 2.61 tok/step | draft=1.77 ms/step, verify=32.66 ms/step, commit=1.88 ms/step
+                               | Prefill : 69 tokens in 373.14 ms  (184.9 tok/s | TTFT = 373.14 ms)
+  MTP-5 (lossless)             | Decode  : 255 tokens in 3372.58 ms  (75.61 tok/s | 13.23 ms/tok) | hash=0x2f62a0cff79d3902
+                               | Spec[mtp]: 77 steps | drafted=385, accepted=179 (46.5%) | mean len = 3.32 tok/step | draft=3.58 ms/step, verify=37.93 ms/step, commit=2.29 ms/step
+                               | Prefill : 69 tokens in 372.25 ms  (185.4 tok/s | TTFT = 372.25 ms)
+  DFlash2-incoai B=8 (lossl)   | Decode  : 255 tokens in 4347.82 ms  (58.65 tok/s | 17.05 ms/tok) | hash=0xa9a765ccd897a1fd
+                               | Spec[dflash2]: 89 steps | drafted=623, accepted=168 (27.0%) | mean len = 2.89 tok/step | draft=3.77 ms/step, verify=44.83 ms/step, commit=0.25 ms/step
+                               | Prefill : 69 tokens in 357.95 ms  (192.8 tok/s | TTFT = 357.95 ms)
+  DFlash2-RadixArk B=8 (lossl) | Decode  : 255 tokens in 4152.46 ms  (61.41 tok/s | 16.28 ms/tok) | hash=0x5197d768e0cc9cdb
+                               | Spec[dflash2]: 85 steps | drafted=595, accepted=170 (28.6%) | mean len = 3.00 tok/step | draft=3.75 ms/step, verify=44.84 ms/step, commit=0.25 ms/step
+                               | Prefill : 69 tokens in 358.60 ms  (192.4 tok/s | TTFT = 358.60 ms)
+  MTP-3 (--turbo-w4)           | Decode  : 255 tokens in 3071.98 ms  (83.01 tok/s | 12.05 ms/tok) | hash=0xcd9a83aa9f528da1
+                               | Spec[mtp]: 102 steps | drafted=306, accepted=153 (50.0%) | mean len = 2.50 tok/step | draft=1.65 ms/step, verify=26.57 ms/step, commit=1.89 ms/step
+                               | Prefill : 69 tokens in 339.69 ms  (203.1 tok/s | TTFT = 339.69 ms)
+  DFlash2-incoai B=8 (turbo)   | Decode  : 255 tokens in 3938.24 ms  (64.75 tok/s | 15.44 ms/tok) | hash=0xd74a98c61713951a
+                               | Spec[dflash2]: 90 steps | drafted=630, accepted=165 (26.2%) | mean len = 2.83 tok/step | draft=3.81 ms/step, verify=39.70 ms/step, commit=0.24 ms/step
+                               | Prefill : 69 tokens in 305.70 ms  (225.7 tok/s | TTFT = 305.70 ms)
+
+>>> W5: Structured JSON Schema Output (-n 256)
+  Raw (--mtp 0, lossless)      | Decode  : 255 tokens in 5882.68 ms  (43.35 tok/s | 23.07 ms/tok) | hash=0x997247a1c135f333
+                               | Prefill : 81 tokens in 358.52 ms  (225.9 tok/s | TTFT = 358.52 ms)
+  MTP-3 (lossless)             | Decode  : 255 tokens in 2424.18 ms  (105.19 tok/s | 9.51 ms/tok) | hash=0x997247a1c135f333
+                               | Spec[mtp]: 65 steps | drafted=195, accepted=192 (98.5%) | mean len = 3.95 tok/step | draft=1.77 ms/step, verify=34.16 ms/step, commit=1.36 ms/step
+                               | Prefill : 81 tokens in 375.67 ms  (215.6 tok/s | TTFT = 375.67 ms)
+  MTP-5 (lossless)             | Decode  : 255 tokens in 1983.90 ms  (128.53 tok/s | 7.78 ms/tok) | hash=0x997247a1c135f333
+                               | Spec[mtp]: 44 steps | drafted=220, accepted=215 (97.7%) | mean len = 5.89 tok/step | draft=3.57 ms/step, verify=39.96 ms/step, commit=1.56 ms/step
+                               | Prefill : 81 tokens in 374.86 ms  (216.1 tok/s | TTFT = 374.86 ms)
+  DFlash2-incoai B=8 (lossl)   | Decode  : 255 tokens in 1660.52 ms  (153.57 tok/s | 6.51 ms/tok) | hash=0x997247a1c135f333
+                               | Spec[dflash2]: 33 steps | drafted=231, accepted=223 (96.5%) | mean len = 7.76 tok/step | draft=2.94 ms/step, verify=47.30 ms/step, commit=0.08 ms/step
+                               | Prefill : 81 tokens in 363.91 ms  (222.6 tok/s | TTFT = 363.91 ms)
+  DFlash2-RadixArk B=8 (lossl) | Decode  : 255 tokens in 1662.38 ms  (153.39 tok/s | 6.52 ms/tok) | hash=0x997247a1c135f333
+                               | Spec[dflash2]: 33 steps | drafted=231, accepted=222 (96.1%) | mean len = 7.73 tok/step | draft=2.92 ms/step, verify=47.37 ms/step, commit=0.08 ms/step
+                               | Prefill : 81 tokens in 363.73 ms  (222.7 tok/s | TTFT = 363.73 ms)
+  MTP-3 (--turbo-w4)           | Decode  : 255 tokens in 1997.35 ms  (127.67 tok/s | 7.83 ms/tok) | hash=0x997247a1c135f333
+                               | Spec[mtp]: 65 steps | drafted=195, accepted=192 (98.5%) | mean len = 3.95 tok/step | draft=1.66 ms/step, verify=27.82 ms/step, commit=1.25 ms/step
+                               | Prefill : 81 tokens in 339.54 ms  (238.6 tok/s | TTFT = 339.54 ms)
+  DFlash2-incoai B=8 (turbo)   | Decode  : 255 tokens in 1479.70 ms  (172.33 tok/s | 5.80 ms/tok) | hash=0x997247a1c135f333
+                               | Spec[dflash2]: 33 steps | drafted=231, accepted=223 (96.5%) | mean len = 7.76 tok/step | draft=2.95 ms/step, verify=41.81 ms/step, commit=0.08 ms/step
+                               | Prefill : 81 tokens in 309.29 ms  (261.9 tok/s | TTFT = 309.29 ms)
