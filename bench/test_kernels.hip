@@ -160,6 +160,70 @@ static bool test_quant_gemv_and_wmma(WeightPool& wp, GpuArena& arena, hipStream_
         if (!pass) all_ok = false;
         printf("  [%s] %s | rel_err(M1=%.5f, M4=%.5f, WMMA64=%.5f) | M1=%.1f GB/s (%.3fms) | M4=%.1f GB/s (%.3fms) | WMMA512=%.2f TOPS (%.3fms)\n",
                pass ? "PASS" : "FAIL", tc.name, rel_m1, rel_m4, rel_wmma, bw_m1, ms_m1, bw_m4, ms_m4, tops, ms_m512);
+
+        // Also verify HIGGS FWHT_32 Hadamard + Lloyd-Max 4-bit (SQ4H_G32) against the exact same Q8_0 reference!
+        if (tc.gtype == GgmlType::Q8_0) {
+            WeightMatrix Wh = repack_tensor_to_gpu(ti, wp, false, false, false, /*force_higgs_w4=*/true);
+            ActQ8 qXh = make_act_q8(arena, M_max, K);
+            launch_quantize_act_q8(dX, qXh, M_max, K, stream, /*fwht=*/true);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            std::vector<float> got_m1, got_wm;
+            auto check_h = [&](int M_run, bool use_wmma, std::vector<float>* save_row0 = nullptr) -> double {
+                if (use_wmma) launch_gemm_wmma(Wh, qXh, dX, dY, M_run, stream);
+                else          launch_gemv_dot4(Wh, qXh, dX, dY, M_run, stream);
+                HIP_CHECK(hipStreamSynchronize(stream));
+                std::vector<float> got((size_t)M_run * N);
+                HIP_CHECK(hipMemcpy(got.data(), dY, got.size() * 4, hipMemcpyDeviceToHost));
+                if (save_row0) save_row0->assign(got.begin(), got.begin() + N);
+                double num = 0.0, den = 0.0;
+                int cm = std::min(M_run, check_M);
+                for (int m = 0; m < cm; ++m) {
+                    for (int n = 0; n < check_N; ++n) {
+                        double diff = got[(size_t)m * N + n] - refY[(size_t)m * check_N + n];
+                        double rval = refY[(size_t)m * check_N + n];
+                        num += diff * diff;
+                        den += rval * rval;
+                    }
+                }
+                return std::sqrt(num / (den + 1e-12));
+            };
+            double hm1 = check_h(1, false, &got_m1), hm4 = check_h(4, false), hwm = check_h(64, true, &got_wm);
+            double num_mw = 0.0, den_mw = 0.0;
+            for (int n = 0; n < N; ++n) {
+                double d = got_m1[n] - got_wm[n];
+                num_mw += d * d; den_mw += (double)got_wm[n] * got_wm[n];
+            }
+            double rel_mw = std::sqrt(num_mw / (den_mw + 1e-12));
+            auto bench_h = [&](int M_b, bool use_wmma, int reps) -> float {
+                hipEvent_t s, e;
+                HIP_CHECK(hipEventCreate(&s)); HIP_CHECK(hipEventCreate(&e));
+                for (int i = 0; i < 3; ++i) {
+                    if (use_wmma) launch_gemm_wmma(Wh, qXh, dX, dY, M_b, stream);
+                    else          launch_gemv_dot4(Wh, qXh, dX, dY, M_b, stream);
+                }
+                HIP_CHECK(hipStreamSynchronize(stream));
+                HIP_CHECK(hipEventRecord(s, stream));
+                for (int i = 0; i < reps; ++i) {
+                    if (use_wmma) launch_gemm_wmma(Wh, qXh, dX, dY, M_b, stream);
+                    else          launch_gemv_dot4(Wh, qXh, dX, dY, M_b, stream);
+                }
+                HIP_CHECK(hipEventRecord(e, stream));
+                HIP_CHECK(hipEventSynchronize(e));
+                float ms = 0; HIP_CHECK(hipEventElapsedTime(&ms, s, e));
+                HIP_CHECK(hipEventDestroy(s)); HIP_CHECK(hipEventDestroy(e));
+                return ms / reps;
+            };
+            float h_m1 = bench_h(1, false, 50), h_m4 = bench_h(4, false, 50), h_m512 = bench_h(512, true, 20);
+            // Theoretical 4-bit Lloyd-Max Gaussian SQNR with g=32 LSQ is ~21.4 dB (rel_err ~0.085 vs FP32 Q8_0),
+            // and GEMV vs WMMA must agree to <1e-4!
+            bool hpass = (hm1 < 0.095 && hm4 < 0.095 && hwm < 0.095 && rel_mw < 1e-4);
+            if (!hpass) all_ok = false;
+            printf("  [%s] Q8_0 -> SQ4H_G32 | rel_err(M1=%.5f, M4=%.5f, WMMA64=%.5f, M1vW=%.2e) | M1=%.1f GB/s (%.3fms) | M4=%.1f GB/s (%.3fms) | WMMA512=%.2f TOPS (%.3fms)\n",
+                   hpass ? "PASS" : "FAIL", hm1, hm4, hwm, rel_mw,
+                   (double)Wh.total_bytes / (h_m1 * 1e6), h_m1,
+                   (double)Wh.total_bytes / (h_m4 * 1e6), h_m4,
+                   (2.0 * 512.0 * N * K) / (h_m512 * 1e9), h_m512);
+        }
     }
     return all_ok;
 }

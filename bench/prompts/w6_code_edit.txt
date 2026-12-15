@@ -1,0 +1,124 @@
+You are an expert AMD ROCm / HIP GPU systems engineer.
+Refactor the following HIP kernel from `src/kernels/qsa_attention.hip` so that:
+1. All `qsa_w32_sum`, `qsa_w32_max`, `qsa_w16_max`, and `qsa_w16_sum` helpers remain intact and unchanged.
+2. Inside `qsa_prep_qkv_kernel`, hoist the `inv_rms` helper into a standalone `__device__ __forceinline__` function `qsa_block_rmsnorm(float val, int32_t tid, int32_t dim, float eps, float* sh_red)` instead of a capture-all lambda.
+3. Add explicit `[[likely]]` / branch hints and keep every single parameter name, shared memory buffer (`sh_buf[256]`, `sh_red[8]`), pointer calculation, and variable name identical.
+4. Output ONLY the complete refactored C++/HIP code block ready to drop back into `src/kernels/qsa_attention.hip`, with brief inline comments noting each change.
+
+```cpp
+#include "kernels/kernels.h"
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <cmath>
+#include <cfloat>
+
+namespace strix {
+
+__device__ __forceinline__ float qsa_w32_sum(float v) {
+    v += __shfl_xor(v, 16, 32);
+    v += __shfl_xor(v,  8, 32);
+    v += __shfl_xor(v,  4, 32);
+    v += __shfl_xor(v,  2, 32);
+    v += __shfl_xor(v,  1, 32);
+    return v;
+}
+
+__device__ __forceinline__ float qsa_w32_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 16, 32));
+    v = fmaxf(v, __shfl_xor(v,  8, 32));
+    v = fmaxf(v, __shfl_xor(v,  4, 32));
+    v = fmaxf(v, __shfl_xor(v,  2, 32));
+    v = fmaxf(v, __shfl_xor(v,  1, 32));
+    return v;
+}
+
+__device__ __forceinline__ float qsa_w16_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    return v;
+}
+
+__device__ __forceinline__ float qsa_w16_sum(float v) {
+    v += __shfl_xor(v, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}
+
+__device__ __forceinline__ float qsa_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+using qsa_h16_vec = __attribute__((__vector_size__(16 * sizeof(_Float16)))) _Float16;
+using qsa_f8_vec  = __attribute__((__vector_size__(8 * sizeof(float)))) float;
+
+// ============================================================================
+// 1. Fused QSA Prep:
+//    - Split interleaved q_gate[M, 16 * 512] -> q[M, 16, 256] + gate[M, 16, 256]
+//    - Apply q_norm + NeoX partial RoPE (dim=64) to q
+//    - Apply k_norm + NeoX partial RoPE (dim=64) to k -> store FP16 into k_cache
+//    - Store v -> FP16 into v_cache
+//    - Apply idx_q_norm + NeoX partial RoPE (dim=64) to idx_q
+//    - Store raw idx_k -> FP16 into idx_k_raw_cache
+//    - Incrementally pool newly completed 4-token blocks -> idx_k_norm -> RoPE(4*b)
+// ============================================================================
+__global__ void qsa_prep_qkv_kernel(
+    const float* __restrict__ q_gate,       // [M, num_q_heads * 2 * head_dim]
+    const float* __restrict__ k_in,         // [M, num_kv_heads * head_dim]
+    const float* __restrict__ v_in,         // [M, num_kv_heads * head_dim]
+    const float* __restrict__ idx_q_in,     // [M, idx_n_heads * idx_head_dim]
+    const float* __restrict__ idx_k_in,     // [M, idx_head_dim]
+    const float* __restrict__ q_norm_w,     // [head_dim]
+    const float* __restrict__ k_norm_w,     // [head_dim]
+    const float* __restrict__ idx_q_norm_w, // [idx_head_dim]
+    float*       __restrict__ q_out,        // [M, num_q_heads, head_dim]
+    float*       __restrict__ gate_out,     // [M, num_q_heads, head_dim]
+    __half*      __restrict__ k_cache,      // [max_ctx, num_kv_heads, head_dim]
+    __half*      __restrict__ v_cache,      // [max_ctx, num_kv_heads, head_dim]
+    float*       __restrict__ idx_q_out,    // [M, idx_n_heads, idx_head_dim]
+    __half*      __restrict__ idx_k_raw,    // [max_ctx, idx_head_dim]
+    int32_t start_pos_val, const int32_t* start_pos_dev, int32_t M,
+    int32_t num_q_heads, int32_t num_kv_heads, int32_t head_dim, int32_t rope_dim,
+    int32_t idx_n_heads, int32_t idx_head_dim,
+    float rope_theta, float eps)
+{
+    const int32_t m   = blockIdx.y;
+    const int32_t bid = blockIdx.x;
+    const int32_t tid = threadIdx.x; // 256 threads (= head_dim)
+    if (m >= M) return;
+
+    const int32_t start_pos = start_pos_dev ? (*start_pos_dev) : start_pos_val;
+    const int32_t pos = start_pos + m;
+    const int32_t half_rope = rope_dim >> 1; // 32
+
+    __shared__ float sh_buf[256];
+    __shared__ float sh_red[8];
+
+    auto block_rmsnorm = [&](float val, int32_t dim) -> float {
+        float wsq = qsa_w32_sum(tid < dim ? val * val : 0.0f);
+        int32_t wid = tid >> 5, lane = tid & 31;
+        if (lane == 0) sh_red[wid] = wsq;
+        __syncthreads();
+        if (wid == 0) {
+            float tot = (lane < (dim >> 5)) ? sh_red[lane] : 0.0f;
+            tot = qsa_w32_sum(tot);
+            if (lane == 0) sh_red[0] = rsqrtf(tot / (float)dim + eps);
+        }
+        __syncthreads();
+        return sh_red[0];
+    };
+
+    if (bid < num_q_heads) {
+        int32_t h = bid;
+        const float* src = q_gate + ((size_t)m * num_q_heads + h) * (2 * head_dim);
+        float qv = src[tid];
+        float gv = src[head_dim + tid];
+        gate_out[((size_t)m * num_q_heads + h) * head_dim + tid] = gv;
+
+        float inv_rms = block_rmsnorm(qv, head_dim);
+        sh_buf[tid] = qv * inv_rms * q_norm_w[tid];
+        __syncthreads();
+```

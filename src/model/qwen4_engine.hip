@@ -67,35 +67,39 @@ bool Qwen4Engine::load(const EngineOptions& opts) {
     printf("[strix-qwen4] Parsed Qwen4-35B-A3B: %d backbone layers + %d MTP | H=%d, hc=%d, vocab=%d | Engram=%s\n",
            cfg_.num_layers, cfg_.num_mtp_layers, cfg_.hidden_size, cfg_.hc_count, cfg_.vocab_size,
            ple_embd_src_ ? "mmap'd (zero-copy host)" : "disabled");
-    printf("[strix-qwen4] Repacking GGUF weights -> gfx1151 Wave32-native SQ* formats (turbo_w4=%d, draft_lm_w4=%d)...\n",
-           (int)opts_.turbo_w4, (int)opts_.draft_lm_w4);
+    printf("[strix-qwen4] Repacking GGUF weights -> gfx1151 Wave32-native SQ* formats (turbo_w4=%d, higgs_w4=%d, draft_lm_w4=%d)...\n",
+           (int)opts_.turbo_w4, (int)opts_.higgs_w4, (int)opts_.draft_lm_w4);
 
+    const bool h4 = opts_.higgs_w4 && !opts_.turbo_w4;
     auto load_layer_weights = [&](int il, LayerWeights& lw) {
         std::string p = "blk." + std::to_string(il) + ".";
         lw.is_recurrent = (il < (int)cfg_.is_recurrent.size()) ? (cfg_.is_recurrent[il] != 0) : false;
         lw.has_ple      = (il == cfg_.ple_layer_idx && ple_embd_src_ != nullptr && gguf_.find_tensor(p + "ple_key.weight") != nullptr);
+        // Apply HIGGS FWHT_32 4-bit only to large Q8_0 backbone layers; keep MTP (blk.40) & tiny K/V projections 100% lossless!
+        const bool lh4  = h4 && (il < cfg_.num_layers);
 
         // HyperConnections
         lw.hc_attn_norm        = upload_f32_vector(gguf_.require_tensor(p + "hc_attn_norm.weight"), weight_pool_);
-        lw.hc_attn_down_inject = repack_tensor_to_gpu(gguf_.require_tensor(p + "hc_attn_down_inject.weight"), weight_pool_, opts_.turbo_w4);
-        lw.hc_attn_up          = repack_tensor_to_gpu(gguf_.require_tensor(p + "hc_attn_up.weight"), weight_pool_, opts_.turbo_w4);
+        lw.hc_attn_down_inject = repack_tensor_to_gpu(gguf_.require_tensor(p + "hc_attn_down_inject.weight"), weight_pool_, opts_.turbo_w4, false, false, lh4);
+        lw.hc_attn_up          = repack_tensor_to_gpu(gguf_.require_tensor(p + "hc_attn_up.weight"), weight_pool_, opts_.turbo_w4, false, false, lh4);
         lw.hc_ffn_norm         = upload_f32_vector(gguf_.require_tensor(p + "hc_ffn_norm.weight"), weight_pool_);
-        lw.hc_ffn_down_inject  = repack_tensor_to_gpu(gguf_.require_tensor(p + "hc_ffn_down_inject.weight"), weight_pool_, opts_.turbo_w4);
-        lw.hc_ffn_up           = repack_tensor_to_gpu(gguf_.require_tensor(p + "hc_ffn_up.weight"), weight_pool_, opts_.turbo_w4);
+        lw.hc_ffn_down_inject  = repack_tensor_to_gpu(gguf_.require_tensor(p + "hc_ffn_down_inject.weight"), weight_pool_, opts_.turbo_w4, false, false, lh4);
+        lw.hc_ffn_up           = repack_tensor_to_gpu(gguf_.require_tensor(p + "hc_ffn_up.weight"), weight_pool_, opts_.turbo_w4, false, false, lh4);
 
         if (lw.is_recurrent) {
-            lw.attn_qkv_gate  = repack_tensor_to_gpu(gguf_.require_tensor(p + "attn_qkv_gate.weight"), weight_pool_, opts_.turbo_w4);
-            lw.ssm_beta_alpha = repack_tensor_to_gpu(gguf_.require_tensor(p + "ssm_beta_alpha.weight"), weight_pool_, false);
+            lw.attn_qkv_gate  = repack_tensor_to_gpu(gguf_.require_tensor(p + "attn_qkv_gate.weight"), weight_pool_, opts_.turbo_w4, false, false, lh4);
+            lw.ssm_beta_alpha = repack_tensor_to_gpu(gguf_.require_tensor(p + "ssm_beta_alpha.weight"), weight_pool_, false, lh4);
             lw.ssm_conv1d     = upload_f32_vector(gguf_.require_tensor(p + "ssm_conv1d.weight"), weight_pool_);
             lw.ssm_a          = upload_f32_vector(gguf_.require_tensor(p + "ssm_a"), weight_pool_);
             lw.ssm_dt_bias    = upload_f32_vector(gguf_.require_tensor(p + "ssm_dt.bias"), weight_pool_);
             lw.ssm_norm       = upload_f32_vector(gguf_.require_tensor(p + "ssm_norm.weight"), weight_pool_);
-            lw.ssm_out        = repack_tensor_to_gpu(gguf_.require_tensor(p + "ssm_out.weight"), weight_pool_, opts_.turbo_w4);
+            lw.ssm_out        = repack_tensor_to_gpu(gguf_.require_tensor(p + "ssm_out.weight"), weight_pool_, opts_.turbo_w4, false, false, lh4);
         } else {
-            lw.attn_q      = repack_tensor_to_gpu(gguf_.require_tensor(p + "attn_q.weight"), weight_pool_, opts_.turbo_w4);
-            lw.attn_k      = repack_tensor_to_gpu(gguf_.require_tensor(p + "attn_k.weight"), weight_pool_, opts_.turbo_w4);
-            lw.attn_v      = repack_tensor_to_gpu(gguf_.require_tensor(p + "attn_v.weight"), weight_pool_, opts_.turbo_w4);
-            lw.attn_output = repack_tensor_to_gpu(gguf_.require_tensor(p + "attn_output.weight"), weight_pool_, opts_.turbo_w4);
+            lw.attn_q      = repack_tensor_to_gpu(gguf_.require_tensor(p + "attn_q.weight"), weight_pool_, opts_.turbo_w4, false, false, lh4);
+            // Keep tiny 1.1 MB QSA K/V projections F16 when attn_q is FWHT-rotated (reads unrotated buf_mixed_!)
+            lw.attn_k      = repack_tensor_to_gpu(gguf_.require_tensor(p + "attn_k.weight"), weight_pool_, opts_.turbo_w4, lh4);
+            lw.attn_v      = repack_tensor_to_gpu(gguf_.require_tensor(p + "attn_v.weight"), weight_pool_, opts_.turbo_w4, lh4);
+            lw.attn_output = repack_tensor_to_gpu(gguf_.require_tensor(p + "attn_output.weight"), weight_pool_, opts_.turbo_w4, false, false, lh4);
             lw.attn_q_norm = upload_f32_vector(gguf_.require_tensor(p + "attn_q_norm.weight"), weight_pool_);
             lw.attn_k_norm = upload_f32_vector(gguf_.require_tensor(p + "attn_k_norm.weight"), weight_pool_);
             lw.idx_q_proj  = repack_tensor_to_gpu(gguf_.require_tensor(p + "indexer.q_proj.weight"), weight_pool_, false, true);
@@ -670,24 +674,26 @@ void Qwen4Engine::run_hc_mix(
     const float* res_hc, const float* w_norm,
     const WeightMatrix& w_down, const WeightMatrix& w_up,
     bool has_inject, float* mixed_f32, ActQ8 mixed_q8, float* inject_scaled,
-    int32_t M, bool skip_rmsnorm)
+    int32_t M, bool skip_rmsnorm, bool fwht_out)
 {
     const int32_t H      = cfg_.hidden_size;
     const int32_t hc_dim = cfg_.hc_dim();
+    const bool fwht_down = (w_down.fmt == WeightFormat::SQ4H_G32);
+    const bool fwht_up   = (w_up.fmt   == WeightFormat::SQ4H_G32);
     // 1. Grouped RMSNorm(res_hc) -> xn_f32 + q8_8192_ (skipped when fused into prior hc_combine!)
     if (!skip_rmsnorm) {
-        launch_rmsnorm_q8(res_hc, w_norm, buf_xn_, q8_8192_, M, hc_dim, H, cfg_.rms_norm_eps, stream_);
+        launch_rmsnorm_q8(res_hc, w_norm, buf_xn_, q8_8192_, M, hc_dim, H, cfg_.rms_norm_eps, stream_, fwht_down);
     }
-    // 2-3. Fused HC_DOWN_INJECT + scale(1/4) + SiLU + inject(2*sigmoid) + q8_256_ (1 kernel for M<=8!)
+    // 2-3. Fused HC_DOWN_INJECT + scale(1/4) + SiLU + inject(2*sigmoid) + q8_256_
     if (!launch_hc_down_split_silu_q8(w_down, q8_8192_, buf_lo_inject_, inject_scaled, q8_256_,
                                       M, cfg_.hc_lowrank, cfg_.hc_count, has_inject, stream_)) {
         launch_linear(w_down, q8_8192_, buf_xn_, buf_lo_inject_, M, stream_);
-        launch_hc_split_silu_q8(buf_lo_inject_, inject_scaled, q8_256_, M, cfg_.hc_lowrank, cfg_.hc_count, has_inject, stream_);
+        launch_hc_split_silu_q8(buf_lo_inject_, inject_scaled, q8_256_, M, cfg_.hc_lowrank, cfg_.hc_count, has_inject, stream_, fwht_up);
     }
-    // 4-5. Fused 128-bit HalfWave/QuarterWave HC_UP + sigmoid(gate)*xn + 4-stream collapse + ActQ8 (1 kernel for M<=8!)
-    if (!launch_hc_up_collapse_q8(w_up, q8_256_, buf_xn_, mixed_f32, mixed_q8, M, H, cfg_.hc_count, stream_)) {
+    // 4-5. Fused 128-bit HalfWave/QuarterWave HC_UP + sigmoid(gate)*xn + 4-stream collapse + ActQ8
+    if (!launch_hc_up_collapse_q8(w_up, q8_256_, buf_xn_, mixed_f32, mixed_q8, M, H, cfg_.hc_count, stream_, fwht_out)) {
         launch_linear(w_up, q8_256_, nullptr, buf_gate_hc_, M, stream_);
-        launch_hc_gate_collapse_q8(buf_xn_, buf_gate_hc_, mixed_f32, mixed_q8, M, H, cfg_.hc_count, stream_);
+        launch_hc_gate_collapse_q8(buf_xn_, buf_gate_hc_, mixed_f32, mixed_q8, M, H, cfg_.hc_count, stream_, fwht_out);
     }
 }
 
@@ -701,7 +707,8 @@ void Qwen4Engine::run_decoder_layer(
     const int32_t* start_pos_dev,
     bool capture_dflash_taps,
     bool attn_norm_ready,
-    const float* next_hc_norm)
+    const float* next_hc_norm,
+    bool next_hc_fwht)
 {
     const int32_t H = cfg_.hidden_size;
 
@@ -722,8 +729,11 @@ void Qwen4Engine::run_decoder_layer(
     }
 
     // 1. Attention HyperConnection Mix (skip rmsnorm if fused into previous layer's FFN combine!)
+    const bool fwht_attn_in = lw.is_recurrent
+        ? (lw.attn_qkv_gate.fmt == WeightFormat::SQ4H_G32)
+        : (lw.attn_q.fmt        == WeightFormat::SQ4H_G32);
     run_hc_mix(res_hc, lw.hc_attn_norm, lw.hc_attn_down_inject, lw.hc_attn_up,
-               true, buf_mixed_, q8_2048_, buf_inject_, M, attn_norm_ready && !lw.has_ple);
+               true, buf_mixed_, q8_2048_, buf_inject_, M, attn_norm_ready && !lw.has_ple, fwht_attn_in);
 
     // 1b. Optional DFlash2 Target Layer Tap (captures mixed HC block input for layer t+1)
     if (capture_dflash_taps && dflash_.available && layer_idx >= 0 && layer_idx < 64) {
@@ -755,11 +765,15 @@ void Qwen4Engine::run_decoder_layer(
             M, cfg_.gdn_num_k_heads, cfg_.gdn_num_v_heads, cfg_.gdn_head_dim,
             cfg_.rms_norm_eps, stream_);
 
+        const bool fwht_ssm_out = (lw.ssm_out.fmt == WeightFormat::SQ4H_G32);
         launch_gdn_recurrence_fused(
             buf_gdn_q_, k_dst, v_dst, buf_gdn_z_, b_dst, d_dst, lw.ssm_norm,
             lc.gdn_state_comm, state_out, buf_attn_out_,
             M, cfg_.gdn_num_k_heads, cfg_.gdn_num_v_heads, cfg_.gdn_head_dim,
-            cfg_.rms_norm_eps, stream_, &q8_4096_);
+            cfg_.rms_norm_eps, stream_, fwht_ssm_out ? nullptr : &q8_4096_);
+        if (fwht_ssm_out) {
+            launch_quantize_act_q8(buf_attn_out_, q8_4096_, M, 4096, stream_, /*fwht=*/true);
+        }
 
         launch_linear(lw.ssm_out, q8_4096_, buf_attn_out_, buf_sub_out_, M, stream_);
     } else {
@@ -795,16 +809,16 @@ void Qwen4Engine::run_decoder_layer(
             start_pos, M, cfg_.num_q_heads, cfg_.num_kv_heads, cfg_.head_dim,
             cfg_.idx_compress, block_topk, use_sparse, stream_, start_pos_dev);
 
-        launch_quantize_act_q8(buf_attn_out_, q8_4096_, M, 4096, stream_);
+        launch_quantize_act_q8(buf_attn_out_, q8_4096_, M, 4096, stream_, /*fwht=*/(lw.attn_output.fmt == WeightFormat::SQ4H_G32));
         launch_linear(lw.attn_output, q8_4096_, buf_attn_out_, buf_sub_out_, M, stream_);
     }
 
     // 3-4. Fused Attention HC Combine + FFN Grouped RMSNorm -> FFN HC Mix!
     launch_hc_combine_rmsnorm_q8(
         res_hc, buf_sub_out_, buf_inject_, lw.hc_ffn_norm, buf_xn_, q8_8192_,
-        M, H, cfg_.hc_count, cfg_.rms_norm_eps, stream_);
+        M, H, cfg_.hc_count, cfg_.rms_norm_eps, stream_, /*fwht=*/(lw.hc_ffn_down_inject.fmt == WeightFormat::SQ4H_G32));
     run_hc_mix(res_hc, lw.hc_ffn_norm, lw.hc_ffn_down_inject, lw.hc_ffn_up,
-               true, buf_mixed_, q8_2048_, buf_inject_, M, /*skip_rmsnorm=*/true);
+               true, buf_mixed_, q8_2048_, buf_inject_, M, /*skip_rmsnorm=*/true, /*fwht_out=*/false);
 
     // 5. MoE Router + Top-8 Experts + Sigmoid-Gated Shared Expert
     launch_moe_router_topk(
@@ -837,7 +851,7 @@ void Qwen4Engine::run_decoder_layer(
     if (next_hc_norm) {
         launch_hc_combine_rmsnorm_q8(
             res_hc, buf_sub_out_, buf_inject_, next_hc_norm, buf_xn_, q8_8192_,
-            M, H, cfg_.hc_count, cfg_.rms_norm_eps, stream_);
+            M, H, cfg_.hc_count, cfg_.rms_norm_eps, stream_, next_hc_fwht);
     } else {
         launch_hc_combine(res_hc, buf_sub_out_, buf_inject_, M, H, cfg_.hc_count, stream_);
     }
@@ -893,14 +907,17 @@ int32_t Qwen4Engine::forward_backbone(
         for (int il = 0; il < cfg_.num_layers; ++il) {
             bool attn_ready = (il > 0 && !layers_[il].has_ple);
             const float* next_norm = nullptr;
+            bool next_fwht = false;
             if (il + 1 < cfg_.num_layers) {
                 next_norm = layers_[il + 1].has_ple ? nullptr : layers_[il + 1].hc_attn_norm;
+                next_fwht = (layers_[il + 1].hc_attn_down_inject.fmt == WeightFormat::SQ4H_G32);
             } else if (fuse_final_norm) {
                 next_norm = output_hc_norm_;
+                next_fwht = (output_hc_down_.fmt == WeightFormat::SQ4H_G32);
             }
             run_decoder_layer(il, layers_[il], caches_[il], buf_res_hc_, start_pos, M,
                               commit_immediately, save_replay_bufs, pos_dev, capture_dflash_taps,
-                              attn_ready, next_norm);
+                              attn_ready, next_norm, next_fwht);
         }
 
         if (h_out_dev) {
@@ -1048,6 +1065,9 @@ void Qwen4Engine::forward_mtp(
             buf_sub_out_, h_src,
             mtp_.enorm, mtp_.hnorm,
             buf_eh_cat_, q8_4096_, M, H, cfg_.hc_count, cfg_.rms_norm_eps, stream_);
+        if (mtp_.eh_proj.fmt == WeightFormat::SQ4H_G32) {
+            launch_quantize_act_q8(buf_eh_cat_, q8_4096_, M * cfg_.hc_count, 4096, stream_, /*fwht=*/true);
+        }
 
         launch_linear(mtp_.eh_proj, q8_4096_, buf_eh_cat_, buf_res_hc_, M * cfg_.hc_count, stream_);
 
@@ -1465,7 +1485,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
     const bool adaptive_df2 = use_df2 && (opts_.dflash2_block < 0);
     const bool adaptive_mtp = !use_df2 && mtp_.available && (opts_.mtp_draft_k < 0);
     const bool use_mtp      = !use_df2 && mtp_.available && (opts_.mtp_draft_k != 0);
-    const int32_t K         = adaptive_mtp ? 6 : opts_.mtp_draft_k;
+    const int32_t K         = adaptive_mtp ? 7 : opts_.mtp_draft_k;
     stats.spec_mode = use_df2 ? (adaptive_df2 ? "dflash2-auto" : "dflash2")
                     : (use_mtp ? (adaptive_mtp ? "mtp-auto" : "mtp") : "none");
 
@@ -1829,10 +1849,11 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
             save_current_checkpoint(false);
         }
     } else if (is_greedy) {
-        // Native Qwen4 Greedy MTP Speculative Decode Loop (fixed K OR confidence-gated adaptive K in [1..6]!)
+        // Native Qwen4 Greedy MTP Speculative Decode Loop (calibrated confidence-gated K in [1..7]!)
         int32_t first_draft = first_draft_tok;
         float   first_prob  = first_draft_conf;
         float   ema_tok_ms  = 0.105f;
+        float   mtp_cal     = 0.85f;
         float* h_cur  = buf_h_mtp_a_;
         float* h_next = buf_h_mtp_b_;
 
@@ -1846,7 +1867,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
 
             int32_t draft_pos = mtp_pos_;
             int32_t prev_d = first_draft;
-            float   p_cum  = first_prob * 0.85f;
+            float   p_cum  = first_prob * mtp_cal;
             const float stop_prob = std::clamp(3.35f * ema_tok_ms, 0.36f, 0.56f);
 
             for (int32_t s = 1; s < step_max_k; ++s) {
@@ -1856,7 +1877,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
                 forward_mtp({prev_d}, h_cur, draft_pos, true, h_next, &next_d, adaptive_mtp ? &next_p : nullptr);
                 verify_batch.push_back(next_d);
                 prev_d = next_d;
-                p_cum *= (next_p * 0.82f);
+                p_cum *= (next_p * mtp_cal);
                 draft_pos++;
                 std::swap(h_cur, h_next);
             }
@@ -1880,6 +1901,11 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
             stats.mtp_steps++;
             stats.mtp_drafted  += cur_k;
             stats.mtp_accepted += n_matched;
+            if (cur_k > 0) {
+                float step_acc = (float)n_matched / (float)cur_k;
+                float target_cal = std::clamp(0.76f + 0.21f * step_acc, 0.78f, 0.96f);
+                mtp_cal = 0.80f * mtp_cal + 0.20f * target_cal;
+            }
 
             // Emit tokens FIRST and compute exact n_commit stopping cleanly BEFORE <|im_end|>!
             double tc0 = now_ms();
@@ -1945,13 +1971,14 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
         // ====================================================================
         // Lossless Stochastic Speculative Decoding (Leviathan et al. 2023)
         // Exact target sampling distribution (temperature, top_k, top_p, min_p,
-        // presence_penalty, repetition_penalty) with confidence-gated MTP-auto!
+        // presence_penalty, repetition_penalty) with calibrated MTP-auto [1..7]!
         // ====================================================================
         TopKDist cur_first_dist = first_draft_dist;
         int32_t  first_draft    = first_draft_tok;
         float    first_d_prob   = first_draft_prob;
         float    first_conf     = first_draft_conf;
         float    ema_tok_ms     = 0.100f;
+        float    mtp_cal        = 0.85f;
         float*   h_cur          = buf_h_mtp_a_;
         float*   h_next         = buf_h_mtp_b_;
 
@@ -1973,7 +2000,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
 
             int32_t draft_pos = mtp_pos_;
             int32_t prev_d = first_draft;
-            float   p_cum  = first_conf * 0.85f;
+            float   p_cum  = first_conf * mtp_cal;
             const float stop_prob = std::clamp(3.35f * ema_tok_ms, 0.34f, 0.56f);
 
             for (int32_t s = 1; s < step_max_k; ++s) {
@@ -1987,7 +2014,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
                 draft_probs[s] = dq;
                 verify_batch.push_back(next_d);
                 prev_d = next_d;
-                p_cum *= (draft_dists[s].probs[0] * 0.82f);
+                p_cum *= (draft_dists[s].probs[0] * mtp_cal);
                 draft_pos++;
                 std::swap(h_cur, h_next);
             }
@@ -2033,6 +2060,11 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
             stats.mtp_steps++;
             stats.mtp_drafted  += cur_k;
             stats.mtp_accepted += n_matched;
+            if (cur_k > 0) {
+                float step_acc = (float)n_matched / (float)cur_k;
+                float target_cal = std::clamp(0.76f + 0.21f * step_acc, 0.78f, 0.96f);
+                mtp_cal = 0.80f * mtp_cal + 0.20f * target_cal;
+            }
 
             // Emit tokens FIRST & stop commit cleanly BEFORE <|im_end|> (zero over-commit!)
             double tc0 = now_ms();
@@ -2107,6 +2139,50 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
     stats.generated_tokens = (int32_t)generated.size() - 1;
     if (stats.generated_tokens < 0) stats.generated_tokens = 0;
     return generated;
+}
+
+// ============================================================================
+// Objective Cross-Entropy NLL & Perplexity Evaluator (chunks of M <= 8)
+// ============================================================================
+Qwen4Engine::PplResult Qwen4Engine::eval_perplexity(const std::vector<int32_t>& tokens, int32_t chunk_m) {
+    PplResult res;
+    if (tokens.size() < 2) return res;
+    if (chunk_m < 1) chunk_m = 1;
+    if (chunk_m > 8) chunk_m = 8;
+
+    reset_state();
+    const int32_t V = cfg_.vocab_size;
+    std::vector<float> host_logits((size_t)chunk_m * V);
+    double sum_nll = 0.0;
+    int32_t n_eval = 0;
+    const int32_t N = std::min((int32_t)tokens.size(), cfg_.max_context - 2);
+    double t0 = now_ms();
+
+    for (int32_t off = 0; off + 1 < N; ) {
+        int32_t len = std::min(chunk_m, N - 1 - off);
+        std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + off + len);
+        forward_backbone(chunk, off, true, false, true, nullptr, nullptr);
+        HIP_CHECK(hipMemcpy(host_logits.data(), buf_logits_, (size_t)len * V * sizeof(float), hipMemcpyDeviceToHost));
+        for (int32_t m = 0; m < len; ++m) {
+            int32_t target = tokens[off + m + 1];
+            const float* row = host_logits.data() + (size_t)m * V;
+            float max_v = row[0];
+            for (int32_t i = 1; i < V; ++i) {
+                if (row[i] > max_v) max_v = row[i];
+            }
+            double sum_exp = 0.0;
+            for (int32_t i = 0; i < V; ++i) sum_exp += std::exp((double)(row[i] - max_v));
+            double log_p = (double)(row[target] - max_v) - std::log(sum_exp);
+            sum_nll += -log_p;
+            n_eval++;
+        }
+        off += len;
+    }
+    res.ms       = now_ms() - t0;
+    res.n_tokens = n_eval;
+    res.nll      = (n_eval > 0) ? (sum_nll / n_eval) : 0.0;
+    res.ppl      = std::exp(res.nll);
+    return res;
 }
 
 } // namespace strix

@@ -9,13 +9,14 @@ Zero external inference frameworks (no llama.cpp, vLLM, SGLang, PyTorch, or Vulk
 ## Highlights
 
 * **94–99.7% LPDDR5X-8000 DRAM Bandwidth on Decode & Verify (`gfx1151` Wave32):**
-  * Custom repacked SoA quantization formats (`SQ8_G32`, `SQ4A_G32`, `SQ5A_G32`, `SQ6_G16`) loaded from Unsloth GGUF (`UD-Q4_K_XL` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `IQ4_XS` / `IQ4_NL`) and mapped directly to `v_dot4_i32_iu8` and `v_wmma_i32_16x16x16_iu8_w32` with **0 VGPR spills** across 8/9 kernel files.
+  * **Lossless compact super-block scale packing + Wave8 cooperative `shfl` scale broadcast:** Custom repacked SoA quantization formats (`SQ8_G32`, compact 4.50 bpw `SQ4A_G32`, compact 5.50 bpw `SQ5A_G32`, compact 6.5625 bpw `SQ6_G16`) loaded from Unsloth GGUF (`UD-Q4_K_XL` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `IQ4_XS` / `IQ4_NL`) cut GPU weight footprint by **-2.07 GB** (`26.74 → 24.67 GB`) with zero FP16 scale pre-multiply rounding, mapped directly to `v_dot4_i32_iu8` and `v_wmma_i32_16x16x16_iu8_w32` with **0 VGPR spills** across 8/9 kernel files.
+  * **Opt-in HIGGS Hadamard 4-bit (`--higgs-w4`, `SQ4H_G32`):** 5-cycle Wave32 `FWHT_32` activation rotation + 16-level Lloyd-Max Gaussian codebook decoded purely in registers via hardware `v_perm_b32` (`__builtin_amdgcn_perm`) on dense `Q8_0` backbone projections (keeping all MoE experts, `blk.40` MTP, QSA K/V, `output_hc`, and `lm_head` 100% lossless) — delivers **+20.3% raw decode (`61.7 tok/s`)** and **+5.7% stochastic `T=1.0` `MTP-auto` (`108.5 tok/s`, up to `192.9 tok/s`)** with near-lossless perplexity (`mean ΔNLL = +0.005` vs `--turbo-w4`'s `+0.150`).
   * **Zero-atomic deduplicated MoE decode/verify** (`240.0 GB/s = 99.7%` of measured 240.6 GB/s DRAM ceiling) and **`BK_FETCH=256` grouped WMMA MoE prefill** (`1,430–1,636 tok/s` cold prefill).
   * **Dual-path Gated DeltaNet:** 305 GB/s MALL register-resident recurrence for decode/verify + hardware FP16 WMMA Chunked-WY (`C=32`) for prefill.
   * **Hardware FP16 WMMA FlashAttention-2 + 40-CU Fixed-Slab Split-KV QSA** with deterministic zero-atomic top-512 sparse block selection.
   * **Zero-copy 20B Engram (`per_layer_token_embd`):** stays host `mmap()`'d on Zen 5 (only `1.15 KB/token` gathered across 16 hashed n-gram heads), keeping the 32 MB MALL cache unpolluted.
 * **Lossless Adaptive Speculative Decoding (Greedy & Stochastic):**
-  * **`--mtp auto` (default):** Native `blk.40` MTP with drift-calibrated confidence gating (`K ∈ [1..6]`) + exact Leviathan et al. rejection & residual sampling via a **25.5 µs/row** 2-stage GPU Top-K kernel (`V = 248,320`, fused `presence_penalty` & `repetition_penalty`).
+  * **`--mtp auto` (default):** Native `blk.40` MTP with empirically calibrated confidence gating (`K ∈ [1..7]`, adaptive `mtp_cal ∈ [0.78, 0.96]`) + exact Leviathan et al. rejection & residual sampling via a **26 µs/row** 2-stage GPU Top-K kernel (`V = 248,320`, fused `presence_penalty` & `repetition_penalty`) — **101–186 tok/s lossless** (**123.5 tok/s** 6-workload geomean).
   * **`--dflash2 <dir> --dflash2-block auto`:** Optional parallel 5-layer DFlash2 block-diffusion drafter (`B ∈ {4, 6, 8}`) reaching **194.3 tok/s lossless** (**225.4 tok/s** `--turbo-w4`) on structured JSON.
 * **SOTA Hybrid SSM (GDN+PLE) + QSA Radix Prefix Cache (`--cache-ram-gb 12`):**
   * Content-addressed, reference-counted **256-token shared QSA KV blocks** (covering all 10 backbone QSA layers + MTP `blk.40`) paired with **63.2 MB pinned recurrent checkpoints** transferred via single-launch coalesced `uint4` GPU kernels.
@@ -28,16 +29,20 @@ Zero external inference frameworks (no llama.cpp, vLLM, SGLang, PyTorch, or Vulk
 
 ## Verified Silicon Benchmarks (`AMD Ryzen AI Max+ 395`, `gfx1151`)
 
-Measured on **Qwen4-35B-A3B `UD-Q4_K_XL`** + 20B Engram (100% identical greedy FNV-1a hashes across Raw, MTP-3, MTP-auto, and DFlash2-auto on all 5 workloads):
+Measured on **Qwen4-35B-A3B `UD-Q4_K_XL`** + 20B Engram (`24.67 GB` GPU weights lossless; 100% bit-exact greedy FNV-1a hash parity verified between `--mtp 0` and `--mtp auto` on all 6 workloads):
 
-### Real-World & Long-Context Decode Throughput
-| Workload | Input Ctx | Raw (`--mtp 0`) | **MTP-auto (Lossless)** | **DFlash2-auto (Lossless)** | **Best `--turbo-w4`** |
-|---|---:|---:|---:|---:|---:|
-| W1: Long HIP Code Audit | 6,605 tok | 51.6 tok/s | **96.8 tok/s** (`3.20` tok/step) | 82.1 tok/s | **99.1 tok/s** |
-| W2: Long Doc Needle Q&A | 9,288 tok | 51.4 tok/s | **117.9 tok/s** (`4.19` tok/step) | 86.6 tok/s | **146.5 tok/s** |
-| W3: `--think` Reasoning | 116 tok | 53.1 tok/s | **106.5 tok/s** (`3.27` tok/step) | 104.2 tok/s | **119.9 tok/s** |
-| W4: C++20 SPSC Codegen | 69 tok | 53.3 tok/s | **96.5 tok/s** (`2.94` tok/step) | 82.4 tok/s | **114.6 tok/s** |
-| W5: Structured JSON | 81 tok | 53.2 tok/s | **150.0 tok/s** (`5.06` tok/step) | **194.3 tok/s** (`7.73`) | **225.4 tok/s** |
+### Real-World & Long-Context Decode Throughput (W1–W6)
+| Workload | Input Ctx | Raw (`--mtp 0`, Lossless) | **MTP-auto (Greedy, Lossless)** | **MTP-auto (`T=1.0`, Lossless)** | Raw (`--mtp 0`, `--higgs-w4`) | **MTP-auto (`T=1.0`, `--higgs-w4`)** |
+|---|---:|---:|---:|---:|---:|---:|
+| W1: Long HIP Code Audit | 6,605 tok | 46.8 tok/s | **103.4 tok/s** (`3.56` tok/step) | 67.9 tok/s | **60.6 tok/s** | **74.6 tok/s** |
+| W2: Long Doc Needle Q&A | 9,288 tok | 51.6 tok/s | **129.0 tok/s** (`5.11` tok/step) | **117.6 tok/s** | **60.4 tok/s** | 90.6 tok/s |
+| W3: `--think` Reasoning | 116 tok | 50.6 tok/s | **101.2 tok/s** (`3.17` tok/step) | 80.1 tok/s | **62.6 tok/s** | **91.7 tok/s** |
+| W4: C++20 SPSC Codegen | 69 tok | 51.8 tok/s | **103.0 tok/s** (`3.19` tok/step) | 79.5 tok/s | **62.8 tok/s** | **86.6 tok/s** |
+| W5: Structured JSON | 81 tok | 54.3 tok/s | **185.8 tok/s** (`7.73` tok/step) | 184.2 tok/s | **62.7 tok/s** | **192.9 tok/s** |
+| W6: HIP Kernel Edit (`omp`) | 2,436 tok | 53.0 tok/s | **136.8 tok/s** (`5.29` tok/step) | 120.7 tok/s | **61.1 tok/s** | **151.8 tok/s** |
+| **6-Workload Geomean** | — | **51.3 tok/s** | **123.5 tok/s** | **102.6 tok/s** | **61.7 tok/s** | **108.5 tok/s** |
+
+*(Objective `M=6` Perplexity via `--eval-ppl 256`: Lossless `UD-Q4_K_XL` W1=`28.87` / W2=`14.71`; `--higgs-w4` W1=`29.77` / W2=`14.42` (`mean ΔNLL = +0.005`); naive `--turbo-w4` W1=`36.53` / W2=`15.69` (`mean ΔNLL = +0.150`).)*
 
 ### Cold Prefill (`max_batch = 2048`, Lossless `UD-Q4_K_XL`)
 * `2,048` tokens (Dense QSA): **1,636.2 tok/s** (`1,251.7 ms`)
@@ -142,7 +147,18 @@ omp --model strix/qwen4-35b-a3b
   -c 32768 -n 512 --mtp auto --think --temp 1.0 --top-p 0.95 --top-k 20 \
   -p "Write a lock-free SPSC ring buffer in C++20."
 
-# Run full 5-workload real-world benchmark suite
+# Optional near-lossless HIGGS Hadamard 4-bit on Q8_0 dense backbone layers (+20% raw / +6-26% T=1.0)
+./build/strix-qwen4 \
+  -m /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  -c 32768 -n 512 --mtp auto --higgs-w4 --think --temp 1.0 --top-p 0.95 --top-k 20 \
+  -p "Write a lock-free SPSC ring buffer in C++20."
+
+# Run objective cross-entropy perplexity check on a prompt file
+./build/strix-qwen4 \
+  -m /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  -c 8192 --mtp 0 --raw --eval-ppl 256 -f bench/prompts/w1_long_code.txt
+
+# Run full 6-workload real-world benchmark suite
 ./bench/bench_realworld.sh ./build/strix-qwen4 /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 ```
 

@@ -103,6 +103,7 @@ __global__ void gemv_dot4_g1_kernel(
     const void*     __restrict__ w_qs,
     const void*     __restrict__ w_qh,
     const void*     __restrict__ w_sc,
+    const void*     __restrict__ w_ds,
     const uint4*    __restrict__ x_qs_u4,  // [M, K/16] (2 uint4 per group of 32!)
     const __half*   __restrict__ x_d,      // [M, K/32]
     const __half2*  __restrict__ x_sum16,  // [M, K/32]
@@ -127,6 +128,7 @@ __global__ void gemv_dot4_g1_kernel(
     if (row >= N) return;
 
     const int32_t n_groups    = K >> 5;
+    const int32_t n_sb        = K >> 8;
     const int32_t x_u4_stride = K >> 4; // 2 uint4 per 32-elem group
 
     float acc[M_BATCH];
@@ -219,8 +221,8 @@ __global__ void gemv_dot4_g1_kernel(
             }
         }
     } else if constexpr (FMT == WeightFormat::SQ4A_G32) {
-        const uint4*   w_row  = reinterpret_cast<const uint4*>(w_qs)   + (size_t)row * n_groups;
-        const __half2* sm_row = reinterpret_cast<const __half2*>(w_sc) + (size_t)row * n_groups;
+        const uint4*   w_row  = reinterpret_cast<const uint4*>(w_qs) + (size_t)row * n_groups;
+        const uint4*   sb_row = reinterpret_cast<const uint4*>(w_sc) + (size_t)row * n_sb;
         const bool     pow2_g = (n_groups & (n_groups - 1)) == 0;
         const int32_t  g_swz  = pow2_g ? (((row & 7) << 5) & (n_groups - 1)) : 0;
         const int32_t  g_mask = pow2_g ? (n_groups - 1) : 0x7FFFFFFF;
@@ -232,7 +234,7 @@ __global__ void gemv_dot4_g1_kernel(
             uint32_t u2 =  w.y       & 0x0F0F0F0Fu, u3 = (w.y >> 4) & 0x0F0F0F0Fu;
             uint32_t u4 =  w.z       & 0x0F0F0F0Fu, u5 = (w.z >> 4) & 0x0F0F0F0Fu;
             uint32_t u6 =  w.w       & 0x0F0F0F0Fu, u7 = (w.w >> 4) & 0x0F0F0F0Fu;
-            float2 sm = __half22float2(sm_row[g]);
+            float2 sm = load_unpack_k4_scale_w8(&sb_row[g >> 3], g & 7);
 
             // Process 2 tokens in lockstep so both activation global loads overlap in flight!
             #pragma unroll
@@ -282,7 +284,7 @@ __global__ void gemv_dot4_g1_kernel(
     } else if constexpr (FMT == WeightFormat::SQ5A_G32) {
         const uint4*    ql_row = reinterpret_cast<const uint4*>(w_qs)    + (size_t)row * n_groups;
         const uint32_t* qh_row = reinterpret_cast<const uint32_t*>(w_qh) + (size_t)row * n_groups;
-        const __half2*  sm_row = reinterpret_cast<const __half2*>(w_sc)  + (size_t)row * n_groups;
+        const uint4*    sb_row = reinterpret_cast<const uint4*>(w_sc)    + (size_t)row * n_sb;
         const bool      pow2_g = (n_groups & (n_groups - 1)) == 0;
         const int32_t   g_swz  = pow2_g ? (((row & 7) << 5) & (n_groups - 1)) : 0;
         const int32_t   g_mask = pow2_g ? (n_groups - 1) : 0x7FFFFFFF;
@@ -299,7 +301,7 @@ __global__ void gemv_dot4_g1_kernel(
             uint32_t u5 = ((w.z >> 4) & 0x0F0F0F0Fu) | ((((h32 >> 20) & 0xFu) * 0x02040810u) & 0x10101010u);
             uint32_t u6 = ( w.w       & 0x0F0F0F0Fu) | ((((h32 >> 24) & 0xFu) * 0x02040810u) & 0x10101010u);
             uint32_t u7 = ((w.w >> 4) & 0x0F0F0F0Fu) | ((((h32 >> 28) & 0xFu) * 0x02040810u) & 0x10101010u);
-            float2 sm = __half22float2(sm_row[g]);
+            float2 sm = load_unpack_k4_scale_w8(&sb_row[g >> 3], g & 7);
 
             #pragma unroll
             for (int t = 0; t < M_BATCH; t += 2) {
@@ -346,12 +348,13 @@ __global__ void gemv_dot4_g1_kernel(
             }
         }
     } else if constexpr (FMT == WeightFormat::SQ6_G16) {
-        const uint4*   ql_row = reinterpret_cast<const uint4*>(w_qs)   + (size_t)row * n_groups;
-        const uint2*   qh_row = reinterpret_cast<const uint2*>(w_qh)   + (size_t)row * n_groups;
-        const __half2* sc_row = reinterpret_cast<const __half2*>(w_sc) + (size_t)row * n_groups;
-        const bool     pow2_g = (n_groups & (n_groups - 1)) == 0;
-        const int32_t  g_swz  = pow2_g ? (((row & 7) << 5) & (n_groups - 1)) : 0;
-        const int32_t  g_mask = pow2_g ? (n_groups - 1) : 0x7FFFFFFF;
+        const uint4*    ql_row = reinterpret_cast<const uint4*>(w_qs)    + (size_t)row * n_groups;
+        const uint2*    qh_row = reinterpret_cast<const uint2*>(w_qh)    + (size_t)row * n_groups;
+        const uint16_t* sc_row = reinterpret_cast<const uint16_t*>(w_sc) + (size_t)row * n_groups;
+        const __half*   ds_row = reinterpret_cast<const __half*>(w_ds)   + (size_t)row * n_sb;
+        const bool      pow2_g = (n_groups & (n_groups - 1)) == 0;
+        const int32_t   g_swz  = pow2_g ? (((row & 7) << 5) & (n_groups - 1)) : 0;
+        const int32_t   g_mask = pow2_g ? (n_groups - 1) : 0x7FFFFFFF;
 
         for (int32_t gi = lane_start; gi < n_groups; gi += lane_step) {
             int32_t g = (gi + g_swz) & g_mask;
@@ -365,7 +368,7 @@ __global__ void gemv_dot4_g1_kernel(
             uint32_t u5 = ((w.z >> 4) & 0x0F0F0F0Fu) | ((h2.y & 0x0C0C0C0Cu) << 2);
             uint32_t u6 = ( w.w       & 0x0F0F0F0Fu) |  (h2.y & 0x30303030u);
             uint32_t u7 = ((w.w >> 4) & 0x0F0F0F0Fu) | ((h2.y & 0xC0C0C0C0u) >> 2);
-            float2 sc = __half22float2(sc_row[g]);
+            float2 sc = unpack_k6_scale(sc_row[g], ds_row[g >> 3]);
 
             #pragma unroll
             for (int t = 0; t < M_BATCH; t += 2) {
@@ -412,6 +415,60 @@ __global__ void gemv_dot4_g1_kernel(
                     float2 s16b = __half22float2(hsb);
                     acc[t + 1] = fmaf((float)d0b, sc.x * xdb, fmaf(-32.0f * sc.x, s16b.x, acc[t + 1]));
                     acc[t + 1] = fmaf((float)d1b, sc.y * xdb, fmaf(-32.0f * sc.y, s16b.y, acc[t + 1]));
+                }
+            }
+        }
+    } else if constexpr (FMT == WeightFormat::SQ4H_G32) {
+        const uint4*  w_row  = reinterpret_cast<const uint4*>(w_qs)  + (size_t)row * n_groups;
+        const __half* s_row  = reinterpret_cast<const __half*>(w_sc) + (size_t)row * n_groups;
+        const bool    pow2_g = (n_groups & (n_groups - 1)) == 0;
+        const int32_t g_swz  = pow2_g ? (((row & 7) << 5) & (n_groups - 1)) : 0;
+        const int32_t g_mask = pow2_g ? (n_groups - 1) : 0x7FFFFFFF;
+
+        for (int32_t gi = lane_start; gi < n_groups; gi += lane_step) {
+            int32_t g = (gi + g_swz) & g_mask;
+            uint4 w = w_row[g];
+            int32_t u0 = decode_higgs4_x4(w.x),       u1 = decode_higgs4_x4(w.x >> 4);
+            int32_t u2 = decode_higgs4_x4(w.y),       u3 = decode_higgs4_x4(w.y >> 4);
+            int32_t u4 = decode_higgs4_x4(w.z),       u5 = decode_higgs4_x4(w.z >> 4);
+            int32_t u6 = decode_higgs4_x4(w.w),       u7 = decode_higgs4_x4(w.w >> 4);
+            float wsc = __half2float(s_row[g]);
+
+            #pragma unroll
+            for (int t = 0; t < M_BATCH; t += 2) {
+                int32_t mt0 = m_offset + t;
+                uint4 x0a = x_qs_u4[(size_t)mt0 * x_u4_stride + g * 2 + 0];
+                uint4 x1a = x_qs_u4[(size_t)mt0 * x_u4_stride + g * 2 + 1];
+                __half hda = x_d[(size_t)mt0 * n_groups + g];
+
+                uint4 x0b, x1b; __half hdb;
+                if (t + 1 < M_BATCH) {
+                    int32_t mt1 = m_offset + t + 1;
+                    x0b = x_qs_u4[(size_t)mt1 * x_u4_stride + g * 2 + 0];
+                    x1b = x_qs_u4[(size_t)mt1 * x_u4_stride + g * 2 + 1];
+                    hdb = x_d[(size_t)mt1 * n_groups + g];
+                }
+
+                int32_t da = __builtin_amdgcn_sudot4(true, u0, true, (int32_t)x0a.x, 0,  false);
+                da = __builtin_amdgcn_sudot4(true, u1, true, (int32_t)x0a.y, da, false);
+                da = __builtin_amdgcn_sudot4(true, u2, true, (int32_t)x0a.z, da, false);
+                da = __builtin_amdgcn_sudot4(true, u3, true, (int32_t)x0a.w, da, false);
+                da = __builtin_amdgcn_sudot4(true, u4, true, (int32_t)x1a.x, da, false);
+                da = __builtin_amdgcn_sudot4(true, u5, true, (int32_t)x1a.y, da, false);
+                da = __builtin_amdgcn_sudot4(true, u6, true, (int32_t)x1a.z, da, false);
+                da = __builtin_amdgcn_sudot4(true, u7, true, (int32_t)x1a.w, da, false);
+                acc[t] = fmaf((float)da, wsc * __half2float(hda), acc[t]);
+
+                if (t + 1 < M_BATCH) {
+                    int32_t db = __builtin_amdgcn_sudot4(true, u0, true, (int32_t)x0b.x, 0,  false);
+                    db = __builtin_amdgcn_sudot4(true, u1, true, (int32_t)x0b.y, db, false);
+                    db = __builtin_amdgcn_sudot4(true, u2, true, (int32_t)x0b.z, db, false);
+                    db = __builtin_amdgcn_sudot4(true, u3, true, (int32_t)x0b.w, db, false);
+                    db = __builtin_amdgcn_sudot4(true, u4, true, (int32_t)x1b.x, db, false);
+                    db = __builtin_amdgcn_sudot4(true, u5, true, (int32_t)x1b.y, db, false);
+                    db = __builtin_amdgcn_sudot4(true, u6, true, (int32_t)x1b.z, db, false);
+                    db = __builtin_amdgcn_sudot4(true, u7, true, (int32_t)x1b.w, db, false);
+                    acc[t + 1] = fmaf((float)db, wsc * __half2float(hdb), acc[t + 1]);
                 }
             }
         }
@@ -464,6 +521,7 @@ __global__ void gemv_dot4_g4_kernel(
     const void*     __restrict__ w_qs,
     const void*     __restrict__ w_qh,
     const void*     __restrict__ w_sc,
+    const void*     __restrict__ w_ds,
     const int32_t*  __restrict__ x_qs_i32,
     const __half*   __restrict__ x_d,
     const __half2*  __restrict__ x_sum16,
@@ -478,6 +536,7 @@ __global__ void gemv_dot4_g4_kernel(
     if (row >= N) return;
 
     const int32_t n_groups = K >> 5;
+    const int32_t n_sb     = K >> 8;
     const int32_t sub      = lane & 3;
     const int32_t g_init   = lane >> 2;
     const int32_t x_row_i32_stride = K >> 2;
@@ -503,11 +562,11 @@ __global__ void gemv_dot4_g4_kernel(
         }
     } else if constexpr (FMT == WeightFormat::SQ4A_G32) {
         const uint32_t* w_row  = reinterpret_cast<const uint32_t*>(w_qs) + (size_t)row * (K >> 3);
-        const __half2*  sm_row = reinterpret_cast<const __half2*>(w_sc)  + (size_t)row * n_groups;
+        const uint4*    sb_row = reinterpret_cast<const uint4*>(w_sc)    + (size_t)row * n_sb;
         for (int32_t g = g_init; g < n_groups; g += 8) {
             uint32_t w = w_row[g * 4 + sub];
             uint32_t lo = w & 0x0F0F0F0Fu, hi = (w >> 4) & 0x0F0F0F0Fu;
-            float2 sm = __half22float2(sm_row[g]);
+            float2 sm = unpack_k4_scale(sb_row[g >> 3], g & 7);
             #pragma unroll
             for (int t = 0; t < M_BATCH; ++t) {
                 int32_t mt = (t < m_active) ? (m_offset + t) : m_offset;
@@ -524,13 +583,13 @@ __global__ void gemv_dot4_g4_kernel(
     } else if constexpr (FMT == WeightFormat::SQ5A_G32) {
         const uint32_t* ql_row = reinterpret_cast<const uint32_t*>(w_qs) + (size_t)row * (K >> 3);
         const uint32_t* qh_row = reinterpret_cast<const uint32_t*>(w_qh) + (size_t)row * n_groups;
-        const __half2*  sm_row = reinterpret_cast<const __half2*>(w_sc)  + (size_t)row * n_groups;
+        const uint4*    sb_row = reinterpret_cast<const uint4*>(w_sc)    + (size_t)row * n_sb;
         const uint32_t  hshift = (uint32_t)(sub * 8);
         for (int32_t g = g_init; g < n_groups; g += 8) {
             uint32_t w = ql_row[g * 4 + sub], h32 = qh_row[g];
             uint32_t lo = (w & 0x0F0F0F0Fu) | ((((h32 >> hshift) & 0xFu) * 0x02040810u) & 0x10101010u);
             uint32_t hi = ((w >> 4) & 0x0F0F0F0Fu) | ((((h32 >> (hshift + 4)) & 0xFu) * 0x02040810u) & 0x10101010u);
-            float2 sm = __half22float2(sm_row[g]);
+            float2 sm = unpack_k4_scale(sb_row[g >> 3], g & 7);
             #pragma unroll
             for (int t = 0; t < M_BATCH; ++t) {
                 int32_t mt = (t < m_active) ? (m_offset + t) : m_offset;
@@ -547,7 +606,8 @@ __global__ void gemv_dot4_g4_kernel(
     } else if constexpr (FMT == WeightFormat::SQ6_G16) {
         const uint32_t* ql_row = reinterpret_cast<const uint32_t*>(w_qs) + (size_t)row * (K >> 3);
         const uint32_t* qh_row = reinterpret_cast<const uint32_t*>(w_qh) + (size_t)row * (K >> 4);
-        const __half*   sc_row = reinterpret_cast<const __half*>(w_sc)   + (size_t)row * (K >> 4);
+        const int8_t*   sc_row = reinterpret_cast<const int8_t*>(w_sc)   + (size_t)row * (K >> 4);
+        const __half*   ds_row = reinterpret_cast<const __half*>(w_ds)   + (size_t)row * n_sb;
         const int32_t half_g = sub >> 1, pair = sub & 1;
         for (int32_t g = g_init; g < n_groups; g += 8) {
             uint32_t w = ql_row[g * 4 + sub], hw = qh_row[g * 2 + half_g];
@@ -555,7 +615,7 @@ __global__ void gemv_dot4_g4_kernel(
                                       : ((w & 0x0F0F0F0Fu) |  (hw & 0x30303030u));
             uint32_t hi = (pair == 0) ? (((w >> 4) & 0x0F0F0F0Fu) | ((hw & 0x0C0C0C0Cu) << 2))
                                       : (((w >> 4) & 0x0F0F0F0Fu) | ((hw & 0xC0C0C0C0u) >> 2));
-            float sc = __half2float(sc_row[g * 2 + half_g]);
+            float sc = __half2float(ds_row[g >> 3]) * (float)sc_row[g * 2 + half_g];
             #pragma unroll
             for (int t = 0; t < M_BATCH; ++t) {
                 int32_t mt = (t < m_active) ? (m_offset + t) : m_offset;
@@ -567,6 +627,22 @@ __global__ void gemv_dot4_g4_kernel(
                     float2 s16 = __half22float2(x_sum16[(size_t)mt * n_groups + g]);
                     acc[t] -= 32.0f * sc * ((half_g == 0) ? s16.x : s16.y);
                 }
+            }
+        }
+    } else if constexpr (FMT == WeightFormat::SQ4H_G32) {
+        const uint32_t* w_row = reinterpret_cast<const uint32_t*>(w_qs) + (size_t)row * (K >> 3);
+        const __half*   s_row = reinterpret_cast<const __half*>(w_sc)   + (size_t)row * n_groups;
+        for (int32_t g = g_init; g < n_groups; g += 8) {
+            uint32_t w = w_row[g * 4 + sub];
+            int32_t lo = decode_higgs4_x4(w), hi = decode_higgs4_x4(w >> 4);
+            float wsc = __half2float(s_row[g]);
+            #pragma unroll
+            for (int t = 0; t < M_BATCH; ++t) {
+                int32_t mt = (t < m_active) ? (m_offset + t) : m_offset;
+                uint2 xv = *reinterpret_cast<const uint2*>(x_qs_i32 + (size_t)mt * x_row_i32_stride + g * 8 + sub * 2);
+                int32_t dot = __builtin_amdgcn_sudot4(true, lo, true, (int32_t)xv.x, 0, false);
+                dot = __builtin_amdgcn_sudot4(true, hi, true, (int32_t)xv.y, dot, false);
+                acc[t] = fmaf((float)dot, wsc * __half2float(x_d[(size_t)mt * n_groups + g]), acc[t]);
             }
         }
     }
@@ -696,7 +772,7 @@ __global__ void gemv_fp_kernel(
 
 template <WeightFormat FMT>
 static void dispatch_gemv_fmt(
-    const void* w_qs, const void* w_qh, const void* w_sc,
+    const void* w_qs, const void* w_qh, const void* w_sc, const void* w_ds,
     const ActQ8& X_q8, float* Y, int32_t N, int32_t K, int32_t M,
     float scale_out, bool accumulate, hipStream_t stream)
 {
@@ -735,25 +811,25 @@ static void dispatch_gemv_fmt(
                     hipLaunchKernelGGL(
                         (gemv_dot4_g1_kernel<FMT, MB, 4>),
                         dim3(N), dim3(128), 0, stream,
-                        w_qs, w_qh, w_sc, x_u4, x_d, x_s, Y, N, K, m_off, m_act, scale_out, accumulate);
+                        w_qs, w_qh, w_sc, w_ds, x_u4, x_d, x_s, Y, N, K, m_off, m_act, scale_out, accumulate);
                 } else if (split_k2) {
                     hipLaunchKernelGGL(
                         (gemv_dot4_g1_kernel<FMT, MB, 2>),
                         dim3(N), dim3(64), 0, stream,
-                        w_qs, w_qh, w_sc, x_u4, x_d, x_s, Y, N, K, m_off, m_act, scale_out, accumulate);
+                        w_qs, w_qh, w_sc, w_ds, x_u4, x_d, x_s, Y, N, K, m_off, m_act, scale_out, accumulate);
                 } else {
                     int32_t grid = (N + 7) >> 3;
                     hipLaunchKernelGGL(
                         (gemv_dot4_g1_kernel<FMT, MB, 1>),
                         dim3(grid), dim3(256), 0, stream,
-                        w_qs, w_qh, w_sc, x_u4, x_d, x_s, Y, N, K, m_off, m_act, scale_out, accumulate);
+                        w_qs, w_qh, w_sc, w_ds, x_u4, x_d, x_s, Y, N, K, m_off, m_act, scale_out, accumulate);
                 }
             } else {
                 int32_t grid = (N + 7) >> 3;
                 hipLaunchKernelGGL(
                     (gemv_dot4_g4_kernel<FMT, MB>),
                     dim3(grid), dim3(256), 0, stream,
-                    w_qs, w_qh, w_sc, x_i32, x_d, x_s, Y, N, K, m_off, m_act, scale_out, accumulate);
+                    w_qs, w_qh, w_sc, w_ds, x_i32, x_d, x_s, Y, N, K, m_off, m_act, scale_out, accumulate);
             }
         };
         if      (m_act == 1) launch_m(std::integral_constant<int, 1>{});
@@ -775,19 +851,23 @@ void launch_gemv_dot4(
     const uint8_t* qs = static_cast<const uint8_t*>(W.qs)     + (size_t)expert_idx * W.stride_qs;
     const uint8_t* qh = W.qh     ? (static_cast<const uint8_t*>(W.qh)     + (size_t)expert_idx * W.stride_qh)     : nullptr;
     const uint8_t* sc = W.scales ? (static_cast<const uint8_t*>(W.scales) + (size_t)expert_idx * W.stride_scales) : nullptr;
+    const uint8_t* ds = W.d_super ? (static_cast<const uint8_t*>(W.d_super) + (size_t)expert_idx * W.stride_d_super) : nullptr;
 
     switch (W.fmt) {
         case WeightFormat::SQ8_G32:
-            dispatch_gemv_fmt<WeightFormat::SQ8_G32>(qs, qh, sc, X_q8, Y, W.N, W.K, M, scale_out, accumulate, stream);
+            dispatch_gemv_fmt<WeightFormat::SQ8_G32>(qs, qh, sc, ds, X_q8, Y, W.N, W.K, M, scale_out, accumulate, stream);
             return;
         case WeightFormat::SQ4A_G32:
-            dispatch_gemv_fmt<WeightFormat::SQ4A_G32>(qs, qh, sc, X_q8, Y, W.N, W.K, M, scale_out, accumulate, stream);
+            dispatch_gemv_fmt<WeightFormat::SQ4A_G32>(qs, qh, sc, ds, X_q8, Y, W.N, W.K, M, scale_out, accumulate, stream);
             return;
         case WeightFormat::SQ5A_G32:
-            dispatch_gemv_fmt<WeightFormat::SQ5A_G32>(qs, qh, sc, X_q8, Y, W.N, W.K, M, scale_out, accumulate, stream);
+            dispatch_gemv_fmt<WeightFormat::SQ5A_G32>(qs, qh, sc, ds, X_q8, Y, W.N, W.K, M, scale_out, accumulate, stream);
             return;
         case WeightFormat::SQ6_G16:
-            dispatch_gemv_fmt<WeightFormat::SQ6_G16>(qs, qh, sc, X_q8, Y, W.N, W.K, M, scale_out, accumulate, stream);
+            dispatch_gemv_fmt<WeightFormat::SQ6_G16>(qs, qh, sc, ds, X_q8, Y, W.N, W.K, M, scale_out, accumulate, stream);
+            return;
+        case WeightFormat::SQ4H_G32:
+            dispatch_gemv_fmt<WeightFormat::SQ4H_G32>(qs, qh, sc, ds, X_q8, Y, W.N, W.K, M, scale_out, accumulate, stream);
             return;
         case WeightFormat::F16:
         case WeightFormat::F32: {
@@ -844,6 +924,7 @@ __global__ void gemv_dot4_indexed_kernel(
     const void*     __restrict__ w_qs,
     const void*     __restrict__ w_qh,
     const void*     __restrict__ w_sc,
+    const void*     __restrict__ w_ds,
     const uint4*    __restrict__ x_qs_u4,
     const __half*   __restrict__ x_d,
     const __half2*  __restrict__ x_sum16,
@@ -859,6 +940,7 @@ __global__ void gemv_dot4_indexed_kernel(
 
     const int32_t row         = row_ids[out_idx];
     const int32_t n_groups    = K >> 5;
+    const int32_t n_sb        = K >> 8;
     const int32_t x_u4_stride = K >> 4;
 
     float acc[M_BATCH];
@@ -866,15 +948,15 @@ __global__ void gemv_dot4_indexed_kernel(
     for (int t = 0; t < M_BATCH; ++t) acc[t] = 0.0f;
 
     if constexpr (FMT == WeightFormat::SQ4A_G32) {
-        const uint4*   w_row  = reinterpret_cast<const uint4*>(w_qs)   + (size_t)row * n_groups;
-        const __half2* sm_row = reinterpret_cast<const __half2*>(w_sc) + (size_t)row * n_groups;
+        const uint4*   w_row  = reinterpret_cast<const uint4*>(w_qs) + (size_t)row * n_groups;
+        const uint4*   sb_row = reinterpret_cast<const uint4*>(w_sc) + (size_t)row * n_sb;
         for (int32_t g = lane; g < n_groups; g += 32) {
             uint4 w = w_row[g];
             uint32_t u0 =  w.x       & 0x0F0F0F0Fu, u1 = (w.x >> 4) & 0x0F0F0F0Fu;
             uint32_t u2 =  w.y       & 0x0F0F0F0Fu, u3 = (w.y >> 4) & 0x0F0F0F0Fu;
             uint32_t u4 =  w.z       & 0x0F0F0F0Fu, u5 = (w.z >> 4) & 0x0F0F0F0Fu;
             uint32_t u6 =  w.w       & 0x0F0F0F0Fu, u7 = (w.w >> 4) & 0x0F0F0F0Fu;
-            float2 sm = __half22float2(sm_row[g]);
+            float2 sm = load_unpack_k4_scale_w8(&sb_row[g >> 3], g & 7);
 
             #pragma unroll
             for (int t = 0; t < M_BATCH; t += 2) {
@@ -917,9 +999,10 @@ __global__ void gemv_dot4_indexed_kernel(
             }
         }
     } else if constexpr (FMT == WeightFormat::SQ6_G16) {
-        const uint4*   ql_row = reinterpret_cast<const uint4*>(w_qs)   + (size_t)row * n_groups;
-        const uint2*   qh_row = reinterpret_cast<const uint2*>(w_qh)   + (size_t)row * n_groups;
-        const __half2* sc_row = reinterpret_cast<const __half2*>(w_sc) + (size_t)row * n_groups;
+        const uint4*    ql_row = reinterpret_cast<const uint4*>(w_qs)    + (size_t)row * n_groups;
+        const uint2*    qh_row = reinterpret_cast<const uint2*>(w_qh)    + (size_t)row * n_groups;
+        const uint16_t* sc_row = reinterpret_cast<const uint16_t*>(w_sc) + (size_t)row * n_groups;
+        const __half*   ds_row = reinterpret_cast<const __half*>(w_ds)   + (size_t)row * n_sb;
         for (int32_t g = lane; g < n_groups; g += 32) {
             uint4 w  = ql_row[g];
             uint2 h2 = qh_row[g];
@@ -931,7 +1014,7 @@ __global__ void gemv_dot4_indexed_kernel(
             uint32_t u5 = ((w.z >> 4) & 0x0F0F0F0Fu) | ((h2.y & 0x0C0C0C0Cu) << 2);
             uint32_t u6 = ( w.w       & 0x0F0F0F0Fu) |  (h2.y & 0x30303030u);
             uint32_t u7 = ((w.w >> 4) & 0x0F0F0F0Fu) | ((h2.y & 0xC0C0C0C0u) >> 2);
-            float2 sc = __half22float2(sc_row[g]);
+            float2 sc = unpack_k6_scale(sc_row[g], ds_row[g >> 3]);
             #pragma unroll
             for (int t = 0; t < M_BATCH; t += 2) {
                 uint4 x0a = x_qs_u4[(size_t)t * x_u4_stride + g * 2 + 0];
@@ -1031,7 +1114,7 @@ void launch_gemv_dot4_indexed(
         auto launch_m = [&](auto m_tag) {
             constexpr int MB = decltype(m_tag)::value;
             hipLaunchKernelGGL((gemv_dot4_indexed_kernel<F, MB>), dim3(grid), dim3(256), 0, stream,
-                               W.qs, W.qh, W.scales, x_u4, x_d, x_s, row_ids, Y, V_sub, W.K);
+                               W.qs, W.qh, W.scales, W.d_super, x_u4, x_d, x_s, row_ids, Y, V_sub, W.K);
         };
         if      (M == 1) launch_m(std::integral_constant<int, 1>{});
         else if (M == 2) launch_m(std::integral_constant<int, 2>{});

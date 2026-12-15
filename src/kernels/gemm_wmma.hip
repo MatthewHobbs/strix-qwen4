@@ -15,10 +15,11 @@ using float8_vec = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 // ============================================================================
 template <WeightFormat FMT>
 __device__ __forceinline__ void load_unpack_b_group32(
-    const void* w_qs, const void* w_qh, const void* w_sc,
+    const void* w_qs, const void* w_qh, const void* w_sc, const void* w_ds,
     int32_t gn, int32_t g, int32_t K, int32_t n_groups,
     uint4& u_lo, uint4& u_hi, float2& sc_out)
 {
+    const int32_t n_sb = K >> 8;
     if constexpr (FMT == WeightFormat::SQ8_G32) {
         const uint4* w_row = reinterpret_cast<const uint4*>(w_qs) + (size_t)gn * (K >> 4);
         u_lo = w_row[g * 2 + 0];
@@ -31,7 +32,7 @@ __device__ __forceinline__ void load_unpack_b_group32(
                            w.y       & 0x0F0F0F0Fu, (w.y >> 4) & 0x0F0F0F0Fu);
         u_hi = make_uint4( w.z       & 0x0F0F0F0Fu, (w.z >> 4) & 0x0F0F0F0Fu,
                            w.w       & 0x0F0F0F0Fu, (w.w >> 4) & 0x0F0F0F0Fu);
-        sc_out = __half22float2(reinterpret_cast<const __half2*>(w_sc)[(size_t)gn * n_groups + g]);
+        sc_out = unpack_k4_scale(reinterpret_cast<const uint4*>(w_sc)[(size_t)gn * n_sb + (g >> 3)], g & 7);
     } else if constexpr (FMT == WeightFormat::SQ5A_G32) {
         uint4    w   = reinterpret_cast<const uint4*>(w_qs)[(size_t)gn * n_groups + g];
         uint32_t h32 = reinterpret_cast<const uint32_t*>(w_qh)[(size_t)gn * n_groups + g];
@@ -45,7 +46,7 @@ __device__ __forceinline__ void load_unpack_b_group32(
             ((w.z >> 4) & 0x0F0F0F0Fu) | ((((h32 >> 20) & 0xFu) * 0x02040810u) & 0x10101010u),
             ( w.w       & 0x0F0F0F0Fu) | ((((h32 >> 24) & 0xFu) * 0x02040810u) & 0x10101010u),
             ((w.w >> 4) & 0x0F0F0F0Fu) | ((((h32 >> 28) & 0xFu) * 0x02040810u) & 0x10101010u));
-        sc_out = __half22float2(reinterpret_cast<const __half2*>(w_sc)[(size_t)gn * n_groups + g]);
+        sc_out = unpack_k4_scale(reinterpret_cast<const uint4*>(w_sc)[(size_t)gn * n_sb + (g >> 3)], g & 7);
     } else if constexpr (FMT == WeightFormat::SQ6_G16) {
         uint4 w  = reinterpret_cast<const uint4*>(w_qs)[(size_t)gn * n_groups + g];
         uint2 h2 = reinterpret_cast<const uint2*>(w_qh)[(size_t)gn * n_groups + g];
@@ -59,7 +60,16 @@ __device__ __forceinline__ void load_unpack_b_group32(
             ((w.z >> 4) & 0x0F0F0F0Fu) | ((h2.y & 0x0C0C0C0Cu) << 2),
             ( w.w       & 0x0F0F0F0Fu) |  (h2.y & 0x30303030u),
             ((w.w >> 4) & 0x0F0F0F0Fu) | ((h2.y & 0xC0C0C0C0u) >> 2));
-        sc_out = __half22float2(reinterpret_cast<const __half2*>(w_sc)[(size_t)gn * n_groups + g]);
+        sc_out = unpack_k6_scale(reinterpret_cast<const uint16_t*>(w_sc)[(size_t)gn * n_groups + g],
+                                 reinterpret_cast<const __half*>(w_ds)[(size_t)gn * n_sb + (g >> 3)]);
+    } else if constexpr (FMT == WeightFormat::SQ4H_G32) {
+        uint4 w = reinterpret_cast<const uint4*>(w_qs)[(size_t)gn * n_groups + g];
+        u_lo = make_uint4((uint32_t)decode_higgs4_x4(w.x), (uint32_t)decode_higgs4_x4(w.x >> 4),
+                          (uint32_t)decode_higgs4_x4(w.y), (uint32_t)decode_higgs4_x4(w.y >> 4));
+        u_hi = make_uint4((uint32_t)decode_higgs4_x4(w.z), (uint32_t)decode_higgs4_x4(w.z >> 4),
+                          (uint32_t)decode_higgs4_x4(w.w), (uint32_t)decode_higgs4_x4(w.w >> 4));
+        float sc = __half2float(reinterpret_cast<const __half*>(w_sc)[(size_t)gn * n_groups + g]);
+        sc_out = make_float2(sc, 0.0f);
     }
 }
 
@@ -251,6 +261,7 @@ __global__ void gemm_wmma_i8_sub_large_bk128_kernel(
     const void*     __restrict__ w_qs,
     const void*     __restrict__ w_qh,
     const void*     __restrict__ w_sc,
+    const void*     __restrict__ w_ds,
     const uint4*    __restrict__ x_qs_u4,
     const __half*   __restrict__ x_d,
     const __half2*  __restrict__ x_sum16,
@@ -322,7 +333,7 @@ __global__ void gemm_wmma_i8_sub_large_bk128_kernel(
                 int32_t gn = block_n + lr;
                 if (gn < N && g_ok) {
                     uint4 u_lo, u_hi; float2 sc_v;
-                    load_unpack_b_group32<FMT>(w_qs, w_qh, w_sc, gn, g, K, n_groups, u_lo, u_hi, sc_v);
+                    load_unpack_b_group32<FMT>(w_qs, w_qh, w_sc, w_ds, gn, g, K, n_groups, u_lo, u_hi, sc_v);
                     sB[lr][c4 * 2 + 0] = u_lo;
                     sB[lr][c4 * 2 + 1] = u_hi;
                     sBsc[c4][lr]       = sc_v;
@@ -388,22 +399,30 @@ __global__ void gemm_wmma_i8_sub_large_bk128_kernel(
                     acc[1][1][i] = fmaf((float)e11[i], da1[i] * bsm[1].y, fmaf(-32.0f * bsm[1].y, sa1[i].y, acc[1][1][i]));
                 }
             } else {
+                constexpr bool B_SIGNED = (FMT == WeightFormat::SQ4H_G32);
                 int8_out i00 = {0,0,0,0,0,0,0,0}, i10 = {0,0,0,0,0,0,0,0};
                 int8_out i01 = {0,0,0,0,0,0,0,0}, i11 = {0,0,0,0,0,0,0,0};
-                i00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0[0], false, b0[0], i00, false);
-                i10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0[1], false, b0[0], i10, false);
-                i01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0[0], false, b0[1], i01, false);
-                i11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0[1], false, b0[1], i11, false);
-                i00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1[0], false, b1[0], i00, false);
-                i10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1[1], false, b1[0], i10, false);
-                i01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1[0], false, b1[1], i01, false);
-                i11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1[1], false, b1[1], i11, false);
+                i00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0[0], B_SIGNED, b0[0], i00, false);
+                i10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0[1], B_SIGNED, b0[0], i10, false);
+                i01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0[0], B_SIGNED, b0[1], i01, false);
+                i11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0[1], B_SIGNED, b0[1], i11, false);
+                i00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1[0], B_SIGNED, b1[0], i00, false);
+                i10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1[1], B_SIGNED, b1[0], i10, false);
+                i01 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1[0], B_SIGNED, b1[1], i01, false);
+                i11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1[1], B_SIGNED, b1[1], i11, false);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    acc[0][0][i] = fmaf((float)i00[i], da0[i] * bsm[0].x, fmaf(-bsm[0].y, sa0[i].x, acc[0][0][i]));
-                    acc[1][0][i] = fmaf((float)i10[i], da1[i] * bsm[0].x, fmaf(-bsm[0].y, sa1[i].x, acc[1][0][i]));
-                    acc[0][1][i] = fmaf((float)i01[i], da0[i] * bsm[1].x, fmaf(-bsm[1].y, sa0[i].x, acc[0][1][i]));
-                    acc[1][1][i] = fmaf((float)i11[i], da1[i] * bsm[1].x, fmaf(-bsm[1].y, sa1[i].x, acc[1][1][i]));
+                    if constexpr (B_SIGNED) {
+                        acc[0][0][i] = fmaf((float)i00[i], da0[i] * bsm[0].x, acc[0][0][i]);
+                        acc[1][0][i] = fmaf((float)i10[i], da1[i] * bsm[0].x, acc[1][0][i]);
+                        acc[0][1][i] = fmaf((float)i01[i], da0[i] * bsm[1].x, acc[0][1][i]);
+                        acc[1][1][i] = fmaf((float)i11[i], da1[i] * bsm[1].x, acc[1][1][i]);
+                    } else {
+                        acc[0][0][i] = fmaf((float)i00[i], da0[i] * bsm[0].x, fmaf(-bsm[0].y, sa0[i].x, acc[0][0][i]));
+                        acc[1][0][i] = fmaf((float)i10[i], da1[i] * bsm[0].x, fmaf(-bsm[0].y, sa1[i].x, acc[1][0][i]));
+                        acc[0][1][i] = fmaf((float)i01[i], da0[i] * bsm[1].x, fmaf(-bsm[1].y, sa0[i].x, acc[0][1][i]));
+                        acc[1][1][i] = fmaf((float)i11[i], da1[i] * bsm[1].x, fmaf(-bsm[1].y, sa1[i].x, acc[1][1][i]));
+                    }
                 }
             }
         }
@@ -443,6 +462,7 @@ __global__ void gemm_wmma_i8_narrow_n_bk128_kernel(
     const void*     __restrict__ w_qs,
     const void*     __restrict__ w_qh,
     const void*     __restrict__ w_sc,
+    const void*     __restrict__ w_ds,
     const uint4*    __restrict__ x_qs_u4,
     const __half*   __restrict__ x_d,
     const __half2*  __restrict__ x_sum16,
@@ -476,7 +496,7 @@ __global__ void gemm_wmma_i8_narrow_n_bk128_kernel(
     const int32_t u4_str   = K >> 4;
     const int32_t r8  = tid >> 3, c8 = tid & 7, kg8 = c8 >> 1; // 16 rows x 8 threads/row (128B!)
     const int32_t r4  = tid >> 2, c4 = tid & 3;                // 32 rows x 4 threads/row (64B!)
-    constexpr bool B_SIGNED = (FMT == WeightFormat::SQ8_G32);
+    constexpr bool B_SIGNED = (FMT == WeightFormat::SQ8_G32 || FMT == WeightFormat::SQ4H_G32);
 
     if constexpr (FMT == WeightFormat::SQ8_G32) {
         const uint4*  w_u4 = reinterpret_cast<const uint4*>(w_qs);
@@ -587,7 +607,7 @@ __global__ void gemm_wmma_i8_narrow_n_bk128_kernel(
                 int32_t gn = block_n + lr;
                 if (gn < N && gb_ok) {
                     uint4 u_lo, u_hi; float2 sc_v;
-                    load_unpack_b_group32<FMT>(w_qs, w_qh, w_sc, gn, g_b, K, n_groups, u_lo, u_hi, sc_v);
+                    load_unpack_b_group32<FMT>(w_qs, w_qh, w_sc, w_ds, gn, g_b, K, n_groups, u_lo, u_hi, sc_v);
                     sB[lr][c4 * 2 + 0] = u_lo;
                     sB[lr][c4 * 2 + 1] = u_hi;
                     sBsc[c4][lr]       = sc_v;
@@ -670,6 +690,7 @@ __global__ void gemm_wmma_i8_skinny_kernel(
     const void*     __restrict__ w_qs,
     const void*     __restrict__ w_qh,
     const void*     __restrict__ w_sc,
+    const void*     __restrict__ w_ds,
     const uint4*    __restrict__ x_qs_u4,
     const __half*   __restrict__ x_d,
     const __half2*  __restrict__ x_sum16,
@@ -700,7 +721,7 @@ __global__ void gemm_wmma_i8_skinny_kernel(
     const int32_t u4_str   = K >> 4;
     const int32_t r8  = tid >> 3, c8 = tid & 7, kg8 = c8 >> 1; // 16 rows x 8 threads/row (128B!)
     const int32_t r4  = tid >> 2, c4 = tid & 3;                // 32 rows x 4 threads/row
-    constexpr bool B_SIGNED = (FMT == WeightFormat::SQ8_G32);
+    constexpr bool B_SIGNED = (FMT == WeightFormat::SQ8_G32 || FMT == WeightFormat::SQ4H_G32);
 
     for (int32_t g0 = 0; g0 < n_groups; g0 += 4) {
         // 1. Load A [16, 128] in 1 single 128B coalesced pass!
@@ -750,7 +771,7 @@ __global__ void gemm_wmma_i8_skinny_kernel(
                 int32_t gn = block_n + lr;
                 if (gn < N && g_ok) {
                     uint4 u_lo, u_hi; float2 sc_v;
-                    load_unpack_b_group32<FMT>(w_qs, w_qh, w_sc, gn, g, K, n_groups, u_lo, u_hi, sc_v);
+                    load_unpack_b_group32<FMT>(w_qs, w_qh, w_sc, w_ds, gn, g, K, n_groups, u_lo, u_hi, sc_v);
                     sB[lr][c4 * 2 + 0] = u_lo;
                     sB[lr][c4 * 2 + 1] = u_hi;
                     sBsc[c4][lr]       = sc_v;
@@ -1056,6 +1077,7 @@ void launch_gemm_wmma(
     const uint8_t* qs = static_cast<const uint8_t*>(W.qs)     + (size_t)expert_idx * W.stride_qs;
     const uint8_t* qh = W.qh     ? (static_cast<const uint8_t*>(W.qh)     + (size_t)expert_idx * W.stride_qh)     : nullptr;
     const uint8_t* sc = W.scales ? (static_cast<const uint8_t*>(W.scales) + (size_t)expert_idx * W.stride_scales) : nullptr;
+    const uint8_t* ds = W.d_super ? (static_cast<const uint8_t*>(W.d_super) + (size_t)expert_idx * W.stride_d_super) : nullptr;
 
     const auto* x_u4 = reinterpret_cast<const uint4*>(X_q8.qs);
     const auto* x_d  = reinterpret_cast<const __half*>(X_q8.d);
@@ -1072,10 +1094,10 @@ void launch_gemm_wmma(
     if (W.fmt == WeightFormat::SQ8_G32) {
         if (skinny) {
             hipLaunchKernelGGL((gemm_wmma_i8_skinny_kernel<WeightFormat::SQ8_G32>), grid_skinny, block_128, 0, stream,
-                qs, qh, sc, x_u4, x_d, x_s, Y, M, W.N, W.K, scale_out, accumulate);
+                qs, qh, sc, ds, x_u4, x_d, x_s, Y, M, W.N, W.K, scale_out, accumulate);
         } else if (narrow_n) {
             hipLaunchKernelGGL((gemm_wmma_i8_narrow_n_bk128_kernel<WeightFormat::SQ8_G32>), grid_narrow, block_128, 0, stream,
-                qs, qh, sc, x_u4, x_d, x_s, Y, M, W.N, W.K, scale_out, accumulate);
+                qs, qh, sc, ds, x_u4, x_d, x_s, Y, M, W.N, W.K, scale_out, accumulate);
         } else {
             hipLaunchKernelGGL(gemm_wmma_i8_sq8_large_bk128_kernel, grid_large, block_256, 0, stream,
                 reinterpret_cast<const uint4*>(qs), reinterpret_cast<const __half*>(sc),
@@ -1086,15 +1108,16 @@ void launch_gemm_wmma(
 
     auto launch_sub = [&](auto fmt_tag) {
         constexpr WeightFormat F = decltype(fmt_tag)::value;
-        if (skinny)        hipLaunchKernelGGL((gemm_wmma_i8_skinny_kernel<F>),          grid_skinny, block_128, 0, stream, qs, qh, sc, x_u4, x_d, x_s, Y, M, W.N, W.K, scale_out, accumulate);
-        else if (narrow_n) hipLaunchKernelGGL((gemm_wmma_i8_narrow_n_bk128_kernel<F>), grid_narrow, block_128, 0, stream, qs, qh, sc, x_u4, x_d, x_s, Y, M, W.N, W.K, scale_out, accumulate);
-        else               hipLaunchKernelGGL((gemm_wmma_i8_sub_large_bk128_kernel<F>),grid_large,  block_256, 0, stream, qs, qh, sc, x_u4, x_d, x_s, Y, M, W.N, W.K, scale_out, accumulate);
+        if (skinny)        hipLaunchKernelGGL((gemm_wmma_i8_skinny_kernel<F>),          grid_skinny, block_128, 0, stream, qs, qh, sc, ds, x_u4, x_d, x_s, Y, M, W.N, W.K, scale_out, accumulate);
+        else if (narrow_n) hipLaunchKernelGGL((gemm_wmma_i8_narrow_n_bk128_kernel<F>), grid_narrow, block_128, 0, stream, qs, qh, sc, ds, x_u4, x_d, x_s, Y, M, W.N, W.K, scale_out, accumulate);
+        else               hipLaunchKernelGGL((gemm_wmma_i8_sub_large_bk128_kernel<F>),grid_large,  block_256, 0, stream, qs, qh, sc, ds, x_u4, x_d, x_s, Y, M, W.N, W.K, scale_out, accumulate);
     };
 
     switch (W.fmt) {
         case WeightFormat::SQ4A_G32: launch_sub(std::integral_constant<WeightFormat, WeightFormat::SQ4A_G32>{}); return;
         case WeightFormat::SQ5A_G32: launch_sub(std::integral_constant<WeightFormat, WeightFormat::SQ5A_G32>{}); return;
         case WeightFormat::SQ6_G16:  launch_sub(std::integral_constant<WeightFormat, WeightFormat::SQ6_G16>{});  return;
+        case WeightFormat::SQ4H_G32: launch_sub(std::integral_constant<WeightFormat, WeightFormat::SQ4H_G32>{}); return;
         case WeightFormat::F16:
             if (W.N <= 512 && (grid_large.x * grid_large.y) < 64u) {
                 hipLaunchKernelGGL(gemm_wmma_f16_narrow_kernel, grid_narrow, block_128, 0, stream,

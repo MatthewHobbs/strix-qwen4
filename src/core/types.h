@@ -29,10 +29,11 @@ enum class WeightFormat : uint8_t {
     F32      = 1,  // 4.000 B/w: small 1D norms, conv1d, ssm_a, dt_bias
     F16      = 2,  // 2.000 B/w: tiny linear projections (router, indexer, PLE proj)
     SQ8_G32  = 3,  // 1.0625 B/w: lossless repack of Q8_0 (int8 qs[N,K] + fp16 d[N,K/32])
-    SQ4A_G32 = 4,  // 0.625  B/w: lossless repack of Q4_K (uint4-packed u4 qs[N,K/2] + fp16x2 sm[N,K/32])
-    SQ5A_G32 = 5,  // 0.750  B/w: lossless repack of Q5_K (u4 ql[N,K/2] + u32 qh[N,K/32] + fp16x2 sm[N,K/32])
-    SQ6_G16  = 6,  // 0.875  B/w: lossless repack of Q6_K (u4 ql[N,K/2] + u2 qh[N,K/4] + fp16 sc[N,K/16])
+    SQ4A_G32 = 4,  // 0.5625 B/w: lossless repack of Q4_K (u4 qs[N,K/2] + compact 16B super-block scales[N,K/256])
+    SQ5A_G32 = 5,  // 0.6875 B/w: lossless repack of Q5_K (u4 ql[N,K/2] + u32 qh[N,K/32] + compact 16B scales[N,K/256])
+    SQ6_G16  = 6,  // 0.8203 B/w: lossless repack of Q6_K (u4 ql[N,K/2] + u2 qh[N,K/4] + i8 sc[N,K/16] + fp16 d[N,K/256])
     IQ4_NL_HOST = 7, // 0.5625 B/w: host-mmap'd IQ4_NL table (token_embd, 20B Engram PLE)
+    SQ4H_G32 = 8,  // 0.5625 B/w: HIGGS FWHT_32 Hadamard + Lloyd-Max 16-level sign-mag 4-bit (u4 qs[N,K/2] + fp16 d[N,K/32])
 };
 
 inline const char* weight_format_name(WeightFormat fmt) {
@@ -44,6 +45,7 @@ inline const char* weight_format_name(WeightFormat fmt) {
         case WeightFormat::SQ5A_G32: return "SQ5A_G32";
         case WeightFormat::SQ6_G16: return "SQ6_G16";
         case WeightFormat::IQ4_NL_HOST: return "IQ4_NL_HOST";
+        case WeightFormat::SQ4H_G32: return "SQ4H_G32";
         default: return "NONE";
     }
 }
@@ -60,14 +62,16 @@ struct WeightMatrix {
     int32_t N = 0;       // Output features (rows)
     int32_t K = 0;       // Input features (cols, multiple of 32 for SQ*)
 
-    void* qs     = nullptr; // Main quantized payloads (int8 / u4 / f16 / f32)
-    void* qh     = nullptr; // High bits (SQ5A: uint32_t[N, K/32], SQ6: uint32_t[N, K/16])
-    void* scales = nullptr; // Scales/mins (SQ8: half[N,K/32], SQ4A/SQ5A: half2[N,K/32], SQ6: half[N,K/16])
+    void* qs      = nullptr; // Main quantized payloads (int8 / u4 / f16 / f32)
+    void* qh      = nullptr; // High bits (SQ5A: uint32_t[N, K/32], SQ6: uint32_t[N, K/16])
+    void* scales  = nullptr; // Scales (SQ8: half[N,K/32], SQ4A/SQ5A: uint4[N,K/256], SQ6: int8_t[N,K/16])
+    void* d_super = nullptr; // Super-block scale (SQ6: half[N,K/256])
 
-    size_t stride_qs     = 0; // Bytes per expert in qs
-    size_t stride_qh     = 0; // Bytes per expert in qh
-    size_t stride_scales = 0; // Bytes per expert in scales
-    size_t total_bytes   = 0;
+    size_t stride_qs      = 0; // Bytes per expert in qs
+    size_t stride_qh      = 0; // Bytes per expert in qh
+    size_t stride_scales  = 0; // Bytes per expert in scales
+    size_t stride_d_super = 0; // Bytes per expert in d_super
+    size_t total_bytes    = 0;
 };
 
 // ============================================================================
@@ -193,10 +197,11 @@ struct EngineOptions {
     std::string dflash2_quant = "sq8"; // DFlash2 weight quant: "sq8", "sq4", or "f16"
     int32_t     max_context   = 8192;  // Allocated QSA KV cache capacity
     int32_t     max_batch     = 2048;  // Max prefill chunk tokens (amortizes 23.35 GB MoE weights 4x!)
-    int32_t     mtp_draft_k   = -1;    // Speculative draft tokens (-1 = adaptive auto 1..6, 0 = disable, 1..6 = fixed)
+    int32_t     mtp_draft_k   = -1;    // Speculative draft tokens (-1 = adaptive auto 1..7, 0 = disable, 1..7 = fixed)
     bool        draft_lm_w4   = true;  // Lossless compact W4 shadow lm_head for MTP/DFlash2 drafting
     int32_t     draft_vocab   = 32768; // Lossless hot+context draft vocab size (0 = full 248K vocab)
-    bool        turbo_w4      = false; // Re-quantize dense Q8_0 layers to SQ4A_G32 for peak tok/s
+    bool        turbo_w4      = false; // Re-quantize all layers to SQ4A_G32 for peak tok/s
+    bool        higgs_w4      = false; // HIGGS FWHT_32 Hadamard + Lloyd-Max 4-bit on Q8_0 dense backbone layers (keeps MoE, MTP & lm_head lossless!)
     bool        use_engram    = true;  // Enable 20B Engram PLE table
     bool        use_hip_graph = false; // Optional HIP Graph capture for decode/MTP (--hip-graph)
     size_t      cache_ram_mb  = 12288; // Hybrid Radix Prefix Cache RAM budget in MB (default: 12 GB, 0 = off)

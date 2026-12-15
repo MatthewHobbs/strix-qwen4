@@ -201,6 +201,16 @@ public:
     PrefixCacheStats prefix_cache_stats() const { return prefix_cache_.stats(); }
     void clear_prefix_cache() { prefix_cache_.clear(); }
 
+    // Objective quality benchmark: evaluates exact cross-entropy NLL & Perplexity over token sequence
+    // in chunks of chunk_m (default 6, matching MTP verify batch size!)
+    struct PplResult {
+        int32_t n_tokens = 0;
+        double  nll      = 0.0;
+        double  ppl      = 0.0;
+        double  ms       = 0.0;
+    };
+    PplResult eval_perplexity(const std::vector<int32_t>& tokens, int32_t chunk_m = 6);
+
     // Direct forward pass (useful for testing & benchmarking)
     // Returns argmax next token ID for the last position (and populates last 4-stream h).
     int32_t forward_backbone(
@@ -255,7 +265,7 @@ private:
         const float* res_hc, const float* w_norm,
         const WeightMatrix& w_down, const WeightMatrix& w_up,
         bool has_inject, float* mixed_f32, ActQ8 mixed_q8, float* inject_scaled,
-        int32_t M, bool skip_rmsnorm = false);
+        int32_t M, bool skip_rmsnorm = false, bool fwht_out = false);
     void run_decoder_layer(
         int32_t layer_idx, const LayerWeights& lw, LayerCache& lc,
         float* res_hc, int32_t start_pos, int32_t M,
@@ -263,7 +273,8 @@ private:
         const int32_t* start_pos_dev = nullptr,
         bool capture_dflash_taps = false,
         bool attn_norm_ready = false,
-        const float* next_hc_norm = nullptr);
+        const float* next_hc_norm = nullptr,
+        bool next_hc_fwht = false);
     bool load_dflash2(const std::string& dir_path);
     void commit_speculative_states(int32_t n_accept, int32_t total_verified);
     void destroy_graphs();

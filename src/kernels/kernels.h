@@ -6,11 +6,72 @@
 
 namespace strix {
 
+#if defined(__HIPCC__)
+// ============================================================================
+// Compact Lossless Super-Block Scale Unpack Helpers (Wave32 Broadcast-Friendly)
+// ============================================================================
+// SQ4A_G32 / SQ5A_G32: 1 uint4 (16B) per 256-elem super-block (8 groups of 32).
+//   sb.x = half2(d, dmin), sb.y = sc_lo4[0..7], sb.z = mn_lo4[0..7],
+//   sb.w = sc_hi2[0..7] (bits 0..15) | mn_hi2[0..7] (bits 16..31).
+__device__ __forceinline__ float2 unpack_k4_scale(uint4 sb, int32_t sub) {
+    const uint32_t sh4 = (uint32_t)(sub << 2);
+    const uint32_t sh2 = (uint32_t)(sub << 1);
+    const uint32_t sc  = ((sb.y >> sh4) & 0xFu) | (((sb.w >> sh2) & 0x3u) << 4);
+    const uint32_t mn  = ((sb.z >> sh4) & 0xFu) | (((sb.w >> (sh2 + 16u)) & 0x3u) << 4);
+    const float2   dd  = __half22float2(*reinterpret_cast<const __half2*>(&sb.x));
+    return make_float2(dd.x * (float)sc, dd.y * (float)mn);
+}
+
+// Cooperative 8-lane super-block load: each lane loads 1 uint32 (4B instead of 16B!)
+// and broadcasts across its 8-lane sub-group via single-cycle ds_swizzle_b32!
+// Precondition: lanes (lane & ~7)..(lane | 7) share the same super-block address sb_ptr,
+//               and sub == (lane & 7).
+__device__ __forceinline__ float2 load_unpack_k4_scale_w8(const uint4* sb_ptr, int32_t sub) {
+    const uint32_t w = reinterpret_cast<const uint32_t*>(sb_ptr)[sub & 3];
+    uint4 sb;
+    sb.x = __shfl(w, 0, 8);
+    sb.y = __shfl(w, 1, 8);
+    sb.z = __shfl(w, 2, 8);
+    sb.w = __shfl(w, 3, 8);
+    return unpack_k4_scale(sb, sub);
+}
+
+// SQ6_G16: int8_t[2] packed in uint16_t per 32-elem group + fp16 super-scale d per 256 elems.
+__device__ __forceinline__ float2 unpack_k6_scale(uint16_t sc2, __half d_h) {
+    const float  d  = __half2float(d_h);
+    const int8_t s0 = (int8_t)(sc2 & 0xFFu);
+    const int8_t s1 = (int8_t)(sc2 >> 8);
+    return make_float2(d * (float)s0, d * (float)s1);
+}
+
+// HIGGS SQ4H_G32: 5-cycle register-only decode of 4 packed sign-magnitude nibbles
+// into 4 signed int8 Lloyd-Max Gaussian codebook values via hardware v_perm_b32!
+// Codebook magnitudes: {6, 18, 31, 44, 58, 75, 96, 127}, bit 3 = sign (1 = negative).
+__device__ __forceinline__ int32_t decode_higgs4_x4(uint32_t nib4) {
+    constexpr uint32_t LUT_LO = 0x2C1F1206u; // {6, 18, 31, 44}
+    constexpr uint32_t LUT_HI = 0x7F604B3Au; // {58, 75, 96, 127}
+    uint32_t mag  = __builtin_amdgcn_perm(LUT_HI, LUT_LO, nib4 & 0x07070707u);
+    uint32_t sbit = (nib4 >> 3) & 0x01010101u;
+    uint32_t smsk = sbit * 0xFFu;
+    return (int32_t)((mag ^ smsk) + sbit);
+}
+
+// Exact 5-cycle Wave32 normalized Walsh-Hadamard transform (FWHT_32) in registers!
+__device__ __forceinline__ float fwht32_wave(float v, int32_t lane) {
+    #pragma unroll
+    for (int stride = 1; stride < 32; stride <<= 1) {
+        float peer = __shfl_xor(v, stride, 32);
+        v = (lane & stride) ? (peer - v) : (v + peer);
+    }
+    return v * 0.17677669529663688f; // 1 / sqrt(32)
+}
+#endif
+
 // ============================================================================
 // 1. Activation Quantization, RMSNorm, Argmax (quant_act.hip)
 // ============================================================================
 void launch_quantize_act_q8(
-    const float* x, ActQ8 out, int32_t M, int32_t K, hipStream_t stream);
+    const float* x, ActQ8 out, int32_t M, int32_t K, hipStream_t stream, bool fwht = false);
 
 void launch_rmsnorm(
     const float* x, const float* w, float* out,
@@ -18,7 +79,7 @@ void launch_rmsnorm(
 
 void launch_rmsnorm_q8(
     const float* x, const float* w, float* out_f32, ActQ8 out_q8,
-    int32_t M, int32_t D, int32_t group_size, float eps, hipStream_t stream);
+    int32_t M, int32_t D, int32_t group_size, float eps, hipStream_t stream, bool fwht = false);
 
 void launch_argmax_batch(
     const float* logits, int32_t* out_ids, float* scratch_vals, int32_t* scratch_ids,
@@ -84,11 +145,11 @@ void launch_hc_init(
 
 void launch_hc_split_silu_q8(
     const float* lo_inject, float* inject_scaled, ActQ8 lo_q8,
-    int32_t M, int32_t hc_lowrank, int32_t hc_count, bool has_inject, hipStream_t stream);
+    int32_t M, int32_t hc_lowrank, int32_t hc_count, bool has_inject, hipStream_t stream, bool fwht = false);
 
 void launch_hc_gate_collapse_q8(
     const float* xn, const float* gate, float* mixed_f32, ActQ8 mixed_q8,
-    int32_t M, int32_t H, int32_t hc_count, hipStream_t stream);
+    int32_t M, int32_t H, int32_t hc_count, hipStream_t stream, bool fwht = false);
 
 // Fused HC_UP GEMV (K=256->8192) + sigmoid(gate)*xn + 4-stream mean collapse + ActQ8 (M <= 8)
 // Fused HC_DOWN_INJECT (WPR=4, channel-swizzled) + Split + SiLU + Inject + ActQ8 in ONE kernel!
@@ -101,7 +162,7 @@ bool launch_hc_down_split_silu_q8(
 bool launch_hc_up_collapse_q8(
     const WeightMatrix& w_up, ActQ8 lo_q8, const float* xn,
     float* mixed_f32, ActQ8 mixed_q8,
-    int32_t M, int32_t H, int32_t hc_count, hipStream_t stream);
+    int32_t M, int32_t H, int32_t hc_count, hipStream_t stream, bool fwht_out = false);
 
 void launch_hc_combine(
     float* res_hc, const float* sublayer_out, const float* inject_scaled,
@@ -111,7 +172,7 @@ void launch_hc_combine(
 void launch_hc_combine_rmsnorm_q8(
     float* res_hc, const float* sublayer_out, const float* inject_scaled,
     const float* next_norm_w, float* xn_f32, ActQ8 xn_q8,
-    int32_t M, int32_t H, int32_t hc_count, float eps, hipStream_t stream);
+    int32_t M, int32_t H, int32_t hc_count, float eps, hipStream_t stream, bool fwht = false);
 
 void launch_mtp_eh_prep(
     const float* tok_emb, const float* h_4stream,

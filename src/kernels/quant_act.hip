@@ -40,6 +40,7 @@ __device__ __forceinline__ float half16_sum(float v) {
 //    Each Wave32 processes one 32-element group (1 thread per element!).
 //    Computes scale d = max(|x|)/127, int8 qs, AND 16-elem partial sums (s_lo, s_hi).
 // ============================================================================
+template <bool FWHT>
 __global__ void quantize_act_q8_kernel(
     const float* __restrict__ x,
     int8_t*      __restrict__ qs,
@@ -55,6 +56,7 @@ __global__ void quantize_act_q8_kernel(
 
     int32_t base = warp_id << 5;
     float v = x[base + lane];
+    if constexpr (FWHT) v = fwht32_wave(v, lane);
     float amax = wave32_max(fabsf(v));
     float d = amax * (1.0f / 127.0f);
     float inv_d = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
@@ -73,22 +75,28 @@ __global__ void quantize_act_q8_kernel(
 }
 
 void launch_quantize_act_q8(
-    const float* x, ActQ8 out, int32_t M, int32_t K, hipStream_t stream)
+    const float* x, ActQ8 out, int32_t M, int32_t K, hipStream_t stream, bool fwht)
 {
     int32_t total_g = M * (K >> 5);
     int32_t warps_per_blk = 4; // 128 threads/block
     int32_t grid = (total_g + warps_per_blk - 1) / warps_per_blk;
-    hipLaunchKernelGGL(
-        quantize_act_q8_kernel, dim3(grid), dim3(warps_per_blk * 32), 0, stream,
-        x, out.qs, reinterpret_cast<__half*>(out.d), reinterpret_cast<__half2*>(out.sum16), M, K);
+    if (fwht) {
+        hipLaunchKernelGGL(
+            (quantize_act_q8_kernel<true>), dim3(grid), dim3(warps_per_blk * 32), 0, stream,
+            x, out.qs, reinterpret_cast<__half*>(out.d), reinterpret_cast<__half2*>(out.sum16), M, K);
+    } else {
+        hipLaunchKernelGGL(
+            (quantize_act_q8_kernel<false>), dim3(grid), dim3(warps_per_blk * 32), 0, stream,
+            x, out.qs, reinterpret_cast<__half*>(out.d), reinterpret_cast<__half2*>(out.sum16), M, K);
+    }
 }
 
 // ============================================================================
-// 2. Grouped / Full RMSNorm (+ optional fused ActQ8 quantization!)
+// 2. Grouped / Full RMSNorm (+ optional fused ActQ8 quantization & FWHT_32!)
 //    Each block handles 1 (token m, group grp) slice of length group_size.
 //    256 threads (8 Wave32) per block -> 8 elements/thread at group_size=2048.
 // ============================================================================
-template <bool WRITE_Q8>
+template <bool WRITE_Q8, bool FWHT = false>
 __global__ void rmsnorm_kernel(
     const float* __restrict__ x,
     const float* __restrict__ w,
@@ -143,6 +151,7 @@ __global__ void rmsnorm_kernel(
             int32_t idx = (g << 5) + lane;
             float v = x_row[idx] * inv_rms * w_row[idx];
             if (o_row) o_row[idx] = v;
+            if constexpr (FWHT) v = fwht32_wave(v, lane);
 
             float amax = wave32_max(fabsf(v));
             float d = amax * (1.0f / 127.0f);
@@ -169,21 +178,29 @@ void launch_rmsnorm(
     int32_t n_grp = D / group_size;
     int32_t block = (group_size >= 256) ? 256 : ((group_size >= 128) ? 128 : 64);
     hipLaunchKernelGGL(
-        rmsnorm_kernel<false>, dim3(M * n_grp), dim3(block), 0, stream,
+        (rmsnorm_kernel<false, false>), dim3(M * n_grp), dim3(block), 0, stream,
         x, w, out, nullptr, nullptr, nullptr, M, D, group_size, eps);
 }
 
 void launch_rmsnorm_q8(
     const float* x, const float* w, float* out_f32, ActQ8 out_q8,
-    int32_t M, int32_t D, int32_t group_size, float eps, hipStream_t stream)
+    int32_t M, int32_t D, int32_t group_size, float eps, hipStream_t stream, bool fwht)
 {
     int32_t n_grp = D / group_size;
     int32_t block = (group_size >= 256) ? 256 : 128;
-    hipLaunchKernelGGL(
-        rmsnorm_kernel<true>, dim3(M * n_grp), dim3(block), 0, stream,
-        x, w, out_f32, out_q8.qs,
-        reinterpret_cast<__half*>(out_q8.d), reinterpret_cast<__half2*>(out_q8.sum16),
-        M, D, group_size, eps);
+    if (fwht) {
+        hipLaunchKernelGGL(
+            (rmsnorm_kernel<true, true>), dim3(M * n_grp), dim3(block), 0, stream,
+            x, w, out_f32, out_q8.qs,
+            reinterpret_cast<__half*>(out_q8.d), reinterpret_cast<__half2*>(out_q8.sum16),
+            M, D, group_size, eps);
+    } else {
+        hipLaunchKernelGGL(
+            (rmsnorm_kernel<true, false>), dim3(M * n_grp), dim3(block), 0, stream,
+            x, w, out_f32, out_q8.qs,
+            reinterpret_cast<__half*>(out_q8.d), reinterpret_cast<__half2*>(out_q8.sum16),
+            M, D, group_size, eps);
+    }
 }
 
 // ============================================================================

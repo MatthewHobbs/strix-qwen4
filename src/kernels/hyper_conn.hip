@@ -71,6 +71,7 @@ void launch_hc_init(
 //    Output: inject_scaled[M, hc_count] = 2 * sigmoid(raw / hc_count)
 //            lo_q8 (ActQ8 of silu(lo / hc_count), dim = hc_lowrank = 256)
 // ============================================================================
+template <bool FWHT>
 __global__ void hc_split_silu_q8_kernel(
     const float* __restrict__ lo_inject,
     float*       __restrict__ inject_scaled,
@@ -96,6 +97,7 @@ __global__ void hc_split_silu_q8_kernel(
     for (int32_t g = wid; g < n_groups; g += n_warps) {
         int32_t idx = (g << 5) + lane;
         float v = fast_silu(row[idx] * inv_hc);
+        if constexpr (FWHT) v = fwht32_wave(v, lane);
 
         float amax  = hc_w32_max(fabsf(v));
         float d     = amax * (1.0f / 127.0f);
@@ -121,13 +123,21 @@ __global__ void hc_split_silu_q8_kernel(
 
 void launch_hc_split_silu_q8(
     const float* lo_inject, float* inject_scaled, ActQ8 lo_q8,
-    int32_t M, int32_t hc_lowrank, int32_t hc_count, bool has_inject, hipStream_t stream)
+    int32_t M, int32_t hc_lowrank, int32_t hc_count, bool has_inject, hipStream_t stream, bool fwht)
 {
-    hipLaunchKernelGGL(
-        hc_split_silu_q8_kernel, dim3(M), dim3(256), 0, stream,
-        lo_inject, inject_scaled,
-        lo_q8.qs, reinterpret_cast<__half*>(lo_q8.d), reinterpret_cast<__half2*>(lo_q8.sum16),
-        M, hc_lowrank, hc_count, has_inject);
+    if (fwht) {
+        hipLaunchKernelGGL(
+            (hc_split_silu_q8_kernel<true>), dim3(M), dim3(256), 0, stream,
+            lo_inject, inject_scaled,
+            lo_q8.qs, reinterpret_cast<__half*>(lo_q8.d), reinterpret_cast<__half2*>(lo_q8.sum16),
+            M, hc_lowrank, hc_count, has_inject);
+    } else {
+        hipLaunchKernelGGL(
+            (hc_split_silu_q8_kernel<false>), dim3(M), dim3(256), 0, stream,
+            lo_inject, inject_scaled,
+            lo_q8.qs, reinterpret_cast<__half*>(lo_q8.d), reinterpret_cast<__half2*>(lo_q8.sum16),
+            M, hc_lowrank, hc_count, has_inject);
+    }
 }
 
 // ============================================================================
@@ -135,6 +145,7 @@ void launch_hc_split_silu_q8(
 //    mixed[m, d] = (1/hc) * sum_{c=0..hc-1} xn[m, c*H+d] * sigmoid(gate[m, c*H+d])
 //    Simultaneously writes mixed_f32[M, H] AND mixed_q8 (ActQ8[M, H])!
 // ============================================================================
+template <bool FWHT>
 __global__ void hc_gate_collapse_q8_kernel(
     const float* __restrict__ xn,
     const float* __restrict__ gate,
@@ -165,6 +176,7 @@ __global__ void hc_gate_collapse_q8_kernel(
     }
     float v = sum * (1.0f / (float)hc_count);
     if (mixed_f32) mixed_f32[(size_t)m * H + d] = v;
+    if constexpr (FWHT) v = fwht32_wave(v, lane);
 
     float amax  = hc_w32_max(fabsf(v));
     float sc    = amax * (1.0f / 127.0f);
@@ -182,16 +194,24 @@ __global__ void hc_gate_collapse_q8_kernel(
 
 void launch_hc_gate_collapse_q8(
     const float* xn, const float* gate, float* mixed_f32, ActQ8 mixed_q8,
-    int32_t M, int32_t H, int32_t hc_count, hipStream_t stream)
+    int32_t M, int32_t H, int32_t hc_count, hipStream_t stream, bool fwht)
 {
     int32_t total_g = M * (H >> 5);
     int32_t warps_per_blk = 4;
     int32_t grid = (total_g + warps_per_blk - 1) / warps_per_blk;
-    hipLaunchKernelGGL(
-        hc_gate_collapse_q8_kernel, dim3(grid), dim3(warps_per_blk * 32), 0, stream,
-        xn, gate, mixed_f32,
-        mixed_q8.qs, reinterpret_cast<__half*>(mixed_q8.d), reinterpret_cast<__half2*>(mixed_q8.sum16),
-        M, H, hc_count);
+    if (fwht) {
+        hipLaunchKernelGGL(
+            (hc_gate_collapse_q8_kernel<true>), dim3(grid), dim3(warps_per_blk * 32), 0, stream,
+            xn, gate, mixed_f32,
+            mixed_q8.qs, reinterpret_cast<__half*>(mixed_q8.d), reinterpret_cast<__half2*>(mixed_q8.sum16),
+            M, H, hc_count);
+    } else {
+        hipLaunchKernelGGL(
+            (hc_gate_collapse_q8_kernel<false>), dim3(grid), dim3(warps_per_blk * 32), 0, stream,
+            xn, gate, mixed_f32,
+            mixed_q8.qs, reinterpret_cast<__half*>(mixed_q8.d), reinterpret_cast<__half2*>(mixed_q8.sum16),
+            M, H, hc_count);
+    }
 }
 
 __device__ __forceinline__ float hc_w16_sum(float v) {
@@ -227,11 +247,12 @@ bool launch_hc_down_split_silu_q8(
 //     - SQ8_G32:  16 lanes/row (2 rows/Wave32 = 512B coalesced uint4!)
 //     - SQ4A/5A/6: 8 lanes/row (4 rows/Wave32 = 512B coalesced uint4!)
 // ============================================================================
-template <WeightFormat FMT, int M_BATCH>
+template <WeightFormat FMT, int M_BATCH, bool FWHT_OUT = false>
 __global__ void hc_up_collapse_hw_q8_kernel(
     const void*    __restrict__ w_qs,
     const void*    __restrict__ w_qh,
     const void*    __restrict__ w_sc,
+    const void*    __restrict__ w_ds,
     const uint4*   __restrict__ lo_qs_u4, // [M, 16]
     const __half*  __restrict__ lo_d,     // [M, 8]
     const __half2* __restrict__ lo_sum16, // [M, 8]
@@ -256,48 +277,48 @@ __global__ void hc_up_collapse_hw_q8_kernel(
         const uint4*  w4   = reinterpret_cast<const uint4*>(w_qs);
         const __half* ws   = reinterpret_cast<const __half*>(w_sc);
 
+        // Preload L2-hot lo_q8 activations ONCE into registers (avoids 8x redundant loads!)
+        uint4 lx[M_BATCH];
+        float ld[M_BATCH];
+        #pragma unroll
+        for (int t = 0; t < M_BATCH; ++t) {
+            lx[t] = lo_qs_u4[(size_t)t * 16 + sub];
+            ld[t] = __half2float(lo_d[(size_t)t * 8 + g]);
+        }
+
         #pragma unroll
         for (int32_t iter = 0; iter < 2; ++iter) {
             int32_t d_loc = iter * 16 + wid * 2 + half;
             int32_t d     = (g_out << 5) + d_loc;
+
+            // Issue all 4 streams' 128-bit weight + scale loads in parallel (4x MLP hiding LPDDR5X latency!)
+            uint4  wv[4];
+            __half hv[4];
+            #pragma unroll
+            for (int32_t c = 0; c < 4; ++c) {
+                int32_t row = c * H + d;
+                wv[c] = w4[(size_t)row * 16 + sub];
+                hv[c] = ws[(size_t)row * 8 + g];
+            }
+
             float sum_c[M_BATCH];
             #pragma unroll
             for (int t = 0; t < M_BATCH; ++t) sum_c[t] = 0.0f;
 
             #pragma unroll
             for (int32_t c = 0; c < 4; ++c) {
-                int32_t row = c * H + d;
-                uint4 w   = w4[(size_t)row * 16 + sub];
-                float wsc = __half2float(ws[(size_t)row * 8 + g]);
+                uint4 w   = wv[c];
+                float wsc = __half2float(hv[c]);
 
                 #pragma unroll
-                for (int t = 0; t < M_BATCH; t += 2) {
-                    uint4  xa  = lo_qs_u4[(size_t)t * 16 + sub];
-                    __half hda = lo_d[(size_t)t * 8 + g];
-                    uint4  xb; __half hdb;
-                    if (t + 1 < M_BATCH) {
-                        xb  = lo_qs_u4[(size_t)(t + 1) * 16 + sub];
-                        hdb = lo_d[(size_t)(t + 1) * 8 + g];
-                    }
-
-                    int32_t da = __builtin_amdgcn_sudot4(true, (int32_t)w.x, true, (int32_t)xa.x, 0,  false);
-                    da = __builtin_amdgcn_sudot4(true, (int32_t)w.y, true, (int32_t)xa.y, da, false);
-                    da = __builtin_amdgcn_sudot4(true, (int32_t)w.z, true, (int32_t)xa.z, da, false);
-                    da = __builtin_amdgcn_sudot4(true, (int32_t)w.w, true, (int32_t)xa.w, da, false);
-                    float gate_a = hc_w16_sum((float)da * (wsc * __half2float(hda)));
+                for (int t = 0; t < M_BATCH; ++t) {
+                    int32_t da = __builtin_amdgcn_sudot4(true, (int32_t)w.x, true, (int32_t)lx[t].x, 0,  false);
+                    da = __builtin_amdgcn_sudot4(true, (int32_t)w.y, true, (int32_t)lx[t].y, da, false);
+                    da = __builtin_amdgcn_sudot4(true, (int32_t)w.z, true, (int32_t)lx[t].z, da, false);
+                    da = __builtin_amdgcn_sudot4(true, (int32_t)w.w, true, (int32_t)lx[t].w, da, false);
+                    float gate = hc_w16_sum((float)da * (wsc * ld[t]));
                     if (sub == 0) {
-                        sum_c[t] = fmaf(xn[(size_t)t * (4 * H) + (size_t)c * H + d], fast_sigmoid(gate_a), sum_c[t]);
-                    }
-
-                    if (t + 1 < M_BATCH) {
-                        int32_t db = __builtin_amdgcn_sudot4(true, (int32_t)w.x, true, (int32_t)xb.x, 0,  false);
-                        db = __builtin_amdgcn_sudot4(true, (int32_t)w.y, true, (int32_t)xb.y, db, false);
-                        db = __builtin_amdgcn_sudot4(true, (int32_t)w.z, true, (int32_t)xb.z, db, false);
-                        db = __builtin_amdgcn_sudot4(true, (int32_t)w.w, true, (int32_t)xb.w, db, false);
-                        float gate_b = hc_w16_sum((float)db * (wsc * __half2float(hdb)));
-                        if (sub == 0) {
-                            sum_c[t + 1] = fmaf(xn[(size_t)(t + 1) * (4 * H) + (size_t)c * H + d], fast_sigmoid(gate_b), sum_c[t + 1]);
-                        }
+                        sum_c[t] = fmaf(xn[(size_t)t * (4 * H) + (size_t)c * H + d], fast_sigmoid(gate), sum_c[t]);
                     }
                 }
             }
@@ -331,7 +352,7 @@ __global__ void hc_up_collapse_hw_q8_kernel(
                 u2 =  w.y       & 0x0F0F0F0Fu; u3 = (w.y >> 4) & 0x0F0F0F0Fu;
                 u4 =  w.z       & 0x0F0F0F0Fu; u5 = (w.z >> 4) & 0x0F0F0F0Fu;
                 u6 =  w.w       & 0x0F0F0F0Fu; u7 = (w.w >> 4) & 0x0F0F0F0Fu;
-                sm = __half22float2(reinterpret_cast<const __half2*>(w_sc)[(size_t)row * 8 + sub]);
+                sm = load_unpack_k4_scale_w8(&reinterpret_cast<const uint4*>(w_sc)[row], sub);
             } else if constexpr (FMT == WeightFormat::SQ5A_G32) {
                 uint4    w   = reinterpret_cast<const uint4*>(w_qs)[(size_t)row * 8 + sub];
                 uint32_t h32 = reinterpret_cast<const uint32_t*>(w_qh)[(size_t)row * 8 + sub];
@@ -343,7 +364,14 @@ __global__ void hc_up_collapse_hw_q8_kernel(
                 u5 = ((w.z >> 4) & 0x0F0F0F0Fu) | ((((h32 >> 20) & 0xFu) * 0x02040810u) & 0x10101010u);
                 u6 = ( w.w       & 0x0F0F0F0Fu) | ((((h32 >> 24) & 0xFu) * 0x02040810u) & 0x10101010u);
                 u7 = ((w.w >> 4) & 0x0F0F0F0Fu) | ((((h32 >> 28) & 0xFu) * 0x02040810u) & 0x10101010u);
-                sm = __half22float2(reinterpret_cast<const __half2*>(w_sc)[(size_t)row * 8 + sub]);
+                sm = load_unpack_k4_scale_w8(&reinterpret_cast<const uint4*>(w_sc)[row], sub);
+            } else if constexpr (FMT == WeightFormat::SQ4H_G32) {
+                uint4 w = reinterpret_cast<const uint4*>(w_qs)[(size_t)row * 8 + sub];
+                u0 = (uint32_t)decode_higgs4_x4(w.x);       u1 = (uint32_t)decode_higgs4_x4(w.x >> 4);
+                u2 = (uint32_t)decode_higgs4_x4(w.y);       u3 = (uint32_t)decode_higgs4_x4(w.y >> 4);
+                u4 = (uint32_t)decode_higgs4_x4(w.z);       u5 = (uint32_t)decode_higgs4_x4(w.z >> 4);
+                u6 = (uint32_t)decode_higgs4_x4(w.w);       u7 = (uint32_t)decode_higgs4_x4(w.w >> 4);
+                sm = make_float2(__half2float(reinterpret_cast<const __half*>(w_sc)[(size_t)row * 8 + sub]), 0.0f);
             } else {
                 uint4 w  = reinterpret_cast<const uint4*>(w_qs)[(size_t)row * 8 + sub];
                 uint2 h2 = reinterpret_cast<const uint2*>(w_qh)[(size_t)row * 8 + sub];
@@ -355,7 +383,8 @@ __global__ void hc_up_collapse_hw_q8_kernel(
                 u5 = ((w.z >> 4) & 0x0F0F0F0Fu) | ((h2.y & 0x0C0C0C0Cu) << 2);
                 u6 = ( w.w       & 0x0F0F0F0Fu) |  (h2.y & 0x30303030u);
                 u7 = ((w.w >> 4) & 0x0F0F0F0Fu) | ((h2.y & 0xC0C0C0C0u) >> 2);
-                sm = __half22float2(reinterpret_cast<const __half2*>(w_sc)[(size_t)row * 8 + sub]);
+                sm = unpack_k6_scale(reinterpret_cast<const uint16_t*>(w_sc)[(size_t)row * 8 + sub],
+                                     reinterpret_cast<const __half*>(w_ds)[row]);
             }
 
             #pragma unroll
@@ -365,7 +394,17 @@ __global__ void hc_up_collapse_hw_q8_kernel(
                 float  xd  = __half2float(lo_d[(size_t)t * 8 + sub]);
                 float2 s16 = __half22float2(lo_sum16[(size_t)t * 8 + sub]);
                 float p;
-                if constexpr (FMT == WeightFormat::SQ6_G16) {
+                if constexpr (FMT == WeightFormat::SQ4H_G32) {
+                    int32_t d0 = __builtin_amdgcn_sudot4(true, (int32_t)u0, true, (int32_t)x0.x, 0,  false);
+                    d0 = __builtin_amdgcn_sudot4(true, (int32_t)u1, true, (int32_t)x0.y, d0, false);
+                    d0 = __builtin_amdgcn_sudot4(true, (int32_t)u2, true, (int32_t)x0.z, d0, false);
+                    d0 = __builtin_amdgcn_sudot4(true, (int32_t)u3, true, (int32_t)x0.w, d0, false);
+                    d0 = __builtin_amdgcn_sudot4(true, (int32_t)u4, true, (int32_t)x1.x, d0, false);
+                    d0 = __builtin_amdgcn_sudot4(true, (int32_t)u5, true, (int32_t)x1.y, d0, false);
+                    d0 = __builtin_amdgcn_sudot4(true, (int32_t)u6, true, (int32_t)x1.z, d0, false);
+                    d0 = __builtin_amdgcn_sudot4(true, (int32_t)u7, true, (int32_t)x1.w, d0, false);
+                    p = (float)d0 * (sm.x * xd);
+                } else if constexpr (FMT == WeightFormat::SQ6_G16) {
                     int32_t d0 = __builtin_amdgcn_sudot4(false, (int32_t)u0, true, (int32_t)x0.x, 0,  false);
                     d0 = __builtin_amdgcn_sudot4(false, (int32_t)u1, true, (int32_t)x0.y, d0, false);
                     d0 = __builtin_amdgcn_sudot4(false, (int32_t)u2, true, (int32_t)x0.z, d0, false);
@@ -404,6 +443,7 @@ __global__ void hc_up_collapse_hw_q8_kernel(
     __syncthreads();
     if (wid < M_BATCH) {
         float v     = s_mix[wid][lane];
+        if constexpr (FWHT_OUT) v = fwht32_wave(v, lane);
         float amax  = hc_w32_max(fabsf(v));
         float sc    = amax * (1.0f / 127.0f);
         float inv_d = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
@@ -431,12 +471,13 @@ using hc_f8_vec   = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 //     - BK=128 (8 threads/row = FULL 128B cacheline loads!) + L2 block swizzle!
 //     - 30.6 KB LDS for SQ8_G32 -> 2 WGs/CU (16 waves/CU), ZERO buf_gate_hc_ DRAM I/O!
 // ============================================================================
-template <WeightFormat FMT>
+template <WeightFormat FMT, bool FWHT_OUT = false>
 __launch_bounds__(256, 2)
 __global__ void hc_up_collapse_wmma_q8_kernel(
     const void*    __restrict__ w_qs,
     const void*    __restrict__ w_qh,
     const void*    __restrict__ w_sc,
+    const void*    __restrict__ w_ds,
     const uint4*   __restrict__ lo_qs_u4, // [M, 16]
     const __half*  __restrict__ lo_d,     // [M, 8]
     const __half2* __restrict__ lo_sum16, // [M, 8]
@@ -468,7 +509,7 @@ __global__ void hc_up_collapse_wmma_q8_kernel(
     const int32_t wn_id  = wid & 3;     // 0..3 -> 32 D-cols (2x16)
     const int32_t l_mn   = lane & 15;
     const int32_t l_half = lane >> 4;
-    constexpr bool B_SIGNED = (FMT == WeightFormat::SQ8_G32);
+    constexpr bool B_SIGNED = (FMT == WeightFormat::SQ8_G32 || FMT == WeightFormat::SQ4H_G32);
 
     // Union reuses sA+sB (27.6 KB) as sOut[32][129] (16.5 KB) in epilogue!
     __shared__ union {
@@ -544,7 +585,8 @@ __global__ void hc_up_collapse_wmma_q8_kernel(
                                            w.y       & 0x0F0F0F0Fu, (w.y >> 4) & 0x0F0F0F0Fu);
                         u_hi = make_uint4( w.z       & 0x0F0F0F0Fu, (w.z >> 4) & 0x0F0F0F0Fu,
                                            w.w       & 0x0F0F0F0Fu, (w.w >> 4) & 0x0F0F0F0Fu);
-                        sc_h = reinterpret_cast<const __half2*>(w_sc)[(size_t)row * 8 + g];
+                        float2 smf = unpack_k4_scale(reinterpret_cast<const uint4*>(w_sc)[row], g);
+                        sc_h = __floats2half2_rn(smf.x, smf.y);
                     } else if constexpr (FMT == WeightFormat::SQ5A_G32) {
                         uint4    w   = reinterpret_cast<const uint4*>(w_qs)[(size_t)row * 8 + g];
                         uint32_t h32 = reinterpret_cast<const uint32_t*>(w_qh)[(size_t)row * 8 + g];
@@ -558,7 +600,15 @@ __global__ void hc_up_collapse_wmma_q8_kernel(
                             ((w.z >> 4) & 0x0F0F0F0Fu) | ((((h32 >> 20) & 0xFu) * 0x02040810u) & 0x10101010u),
                             ( w.w       & 0x0F0F0F0Fu) | ((((h32 >> 24) & 0xFu) * 0x02040810u) & 0x10101010u),
                             ((w.w >> 4) & 0x0F0F0F0Fu) | ((((h32 >> 28) & 0xFu) * 0x02040810u) & 0x10101010u));
-                        sc_h = reinterpret_cast<const __half2*>(w_sc)[(size_t)row * 8 + g];
+                        float2 smf = unpack_k4_scale(reinterpret_cast<const uint4*>(w_sc)[row], g);
+                        sc_h = __floats2half2_rn(smf.x, smf.y);
+                    } else if constexpr (FMT == WeightFormat::SQ4H_G32) {
+                        uint4 w = reinterpret_cast<const uint4*>(w_qs)[(size_t)row * 8 + g];
+                        u_lo = make_uint4((uint32_t)decode_higgs4_x4(w.x), (uint32_t)decode_higgs4_x4(w.x >> 4),
+                                          (uint32_t)decode_higgs4_x4(w.y), (uint32_t)decode_higgs4_x4(w.y >> 4));
+                        u_hi = make_uint4((uint32_t)decode_higgs4_x4(w.z), (uint32_t)decode_higgs4_x4(w.z >> 4),
+                                          (uint32_t)decode_higgs4_x4(w.w), (uint32_t)decode_higgs4_x4(w.w >> 4));
+                        sc_h = __halves2half2(reinterpret_cast<const __half*>(w_sc)[(size_t)row * 8 + g], __float2half(0.0f));
                     } else {
                         uint4 w  = reinterpret_cast<const uint4*>(w_qs)[(size_t)row * 8 + g];
                         uint2 h2 = reinterpret_cast<const uint2*>(w_qh)[(size_t)row * 8 + g];
@@ -572,7 +622,9 @@ __global__ void hc_up_collapse_wmma_q8_kernel(
                             ((w.z >> 4) & 0x0F0F0F0Fu) | ((h2.y & 0x0C0C0C0Cu) << 2),
                             ( w.w       & 0x0F0F0F0Fu) |  (h2.y & 0x30303030u),
                             ((w.w >> 4) & 0x0F0F0F0Fu) | ((h2.y & 0xC0C0C0C0u) >> 2));
-                        sc_h = reinterpret_cast<const __half2*>(w_sc)[(size_t)row * 8 + g];
+                        float2 smf = unpack_k6_scale(reinterpret_cast<const uint16_t*>(w_sc)[(size_t)row * 8 + g],
+                                                     reinterpret_cast<const __half*>(w_ds)[row]);
+                        sc_h = __floats2half2_rn(smf.x, smf.y);
                     }
                     u.ab.sB[lr][c4 * 2 + 0] = u_lo;
                     u.ab.sB[lr][c4 * 2 + 1] = u_hi;
@@ -714,6 +766,7 @@ __global__ void hc_up_collapse_wmma_q8_kernel(
             int32_t gm    = block_m + half * 32 + m_loc;
             if (gm < M) {
                 float v     = u.sOut[m_loc][g_sub * 32 + lane];
+                if constexpr (FWHT_OUT) v = fwht32_wave(v, lane);
                 float amax  = hc_w32_max(fabsf(v));
                 float sc    = amax * (1.0f / 127.0f);
                 float inv_d = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
@@ -736,7 +789,7 @@ __global__ void hc_up_collapse_wmma_q8_kernel(
 bool launch_hc_up_collapse_q8(
     const WeightMatrix& w_up, ActQ8 lo_q8, const float* xn,
     float* mixed_f32, ActQ8 mixed_q8,
-    int32_t M, int32_t H, int32_t hc_count, hipStream_t stream)
+    int32_t M, int32_t H, int32_t hc_count, hipStream_t stream, bool fwht_out)
 {
     if (hc_count != 4 || w_up.K != 256 || w_up.N != 4 * H || !mixed_f32) return false;
     const auto* lo_u4 = reinterpret_cast<const uint4*>(lo_q8.qs);
@@ -749,23 +802,22 @@ bool launch_hc_up_collapse_q8(
         if ((H & 127) != 0) return false;
         dim3 grid((M + 63) / 64, H >> 7);
         dim3 block(256);
+        auto launch_wmma_f = [&](auto fmt_tag) {
+            constexpr WeightFormat F = decltype(fmt_tag)::value;
+            if (fwht_out) {
+                hipLaunchKernelGGL((hc_up_collapse_wmma_q8_kernel<F, true>), grid, block, 0, stream,
+                    w_up.qs, w_up.qh, w_up.scales, w_up.d_super, lo_u4, lo_d, lo_s, xn, mixed_f32, mixed_q8.qs, o_d, o_s, M, H);
+            } else {
+                hipLaunchKernelGGL((hc_up_collapse_wmma_q8_kernel<F, false>), grid, block, 0, stream,
+                    w_up.qs, w_up.qh, w_up.scales, w_up.d_super, lo_u4, lo_d, lo_s, xn, mixed_f32, mixed_q8.qs, o_d, o_s, M, H);
+            }
+        };
         switch (w_up.fmt) {
-            case WeightFormat::SQ8_G32:
-                hipLaunchKernelGGL((hc_up_collapse_wmma_q8_kernel<WeightFormat::SQ8_G32>), grid, block, 0, stream,
-                    w_up.qs, w_up.qh, w_up.scales, lo_u4, lo_d, lo_s, xn, mixed_f32, mixed_q8.qs, o_d, o_s, M, H);
-                return true;
-            case WeightFormat::SQ4A_G32:
-                hipLaunchKernelGGL((hc_up_collapse_wmma_q8_kernel<WeightFormat::SQ4A_G32>), grid, block, 0, stream,
-                    w_up.qs, w_up.qh, w_up.scales, lo_u4, lo_d, lo_s, xn, mixed_f32, mixed_q8.qs, o_d, o_s, M, H);
-                return true;
-            case WeightFormat::SQ5A_G32:
-                hipLaunchKernelGGL((hc_up_collapse_wmma_q8_kernel<WeightFormat::SQ5A_G32>), grid, block, 0, stream,
-                    w_up.qs, w_up.qh, w_up.scales, lo_u4, lo_d, lo_s, xn, mixed_f32, mixed_q8.qs, o_d, o_s, M, H);
-                return true;
-            case WeightFormat::SQ6_G16:
-                hipLaunchKernelGGL((hc_up_collapse_wmma_q8_kernel<WeightFormat::SQ6_G16>), grid, block, 0, stream,
-                    w_up.qs, w_up.qh, w_up.scales, lo_u4, lo_d, lo_s, xn, mixed_f32, mixed_q8.qs, o_d, o_s, M, H);
-                return true;
+            case WeightFormat::SQ8_G32:  launch_wmma_f(std::integral_constant<WeightFormat, WeightFormat::SQ8_G32>{});  return true;
+            case WeightFormat::SQ4A_G32: launch_wmma_f(std::integral_constant<WeightFormat, WeightFormat::SQ4A_G32>{}); return true;
+            case WeightFormat::SQ5A_G32: launch_wmma_f(std::integral_constant<WeightFormat, WeightFormat::SQ5A_G32>{}); return true;
+            case WeightFormat::SQ6_G16:  launch_wmma_f(std::integral_constant<WeightFormat, WeightFormat::SQ6_G16>{});  return true;
+            case WeightFormat::SQ4H_G32: launch_wmma_f(std::integral_constant<WeightFormat, WeightFormat::SQ4H_G32>{}); return true;
             default: return false;
         }
     }
@@ -777,9 +829,15 @@ bool launch_hc_up_collapse_q8(
         constexpr WeightFormat F = decltype(fmt_tag)::value;
         auto launch_m = [&](auto m_tag) {
             constexpr int MB = decltype(m_tag)::value;
-            hipLaunchKernelGGL((hc_up_collapse_hw_q8_kernel<F, MB>), grid, block, 0, stream,
-                w_up.qs, w_up.qh, w_up.scales, lo_u4, lo_d, lo_s, xn, mixed_f32,
-                mixed_q8.qs, o_d, o_s, H);
+            if (fwht_out) {
+                hipLaunchKernelGGL((hc_up_collapse_hw_q8_kernel<F, MB, true>), grid, block, 0, stream,
+                    w_up.qs, w_up.qh, w_up.scales, w_up.d_super, lo_u4, lo_d, lo_s, xn, mixed_f32,
+                    mixed_q8.qs, o_d, o_s, H);
+            } else {
+                hipLaunchKernelGGL((hc_up_collapse_hw_q8_kernel<F, MB, false>), grid, block, 0, stream,
+                    w_up.qs, w_up.qh, w_up.scales, w_up.d_super, lo_u4, lo_d, lo_s, xn, mixed_f32,
+                    mixed_q8.qs, o_d, o_s, H);
+            }
         };
         if      (M == 1) launch_m(std::integral_constant<int, 1>{});
         else if (M == 2) launch_m(std::integral_constant<int, 2>{});
@@ -796,6 +854,7 @@ bool launch_hc_up_collapse_q8(
         case WeightFormat::SQ4A_G32: dispatch(std::integral_constant<WeightFormat, WeightFormat::SQ4A_G32>{}); break;
         case WeightFormat::SQ5A_G32: dispatch(std::integral_constant<WeightFormat, WeightFormat::SQ5A_G32>{}); break;
         case WeightFormat::SQ6_G16:  dispatch(std::integral_constant<WeightFormat, WeightFormat::SQ6_G16>{});  break;
+        case WeightFormat::SQ4H_G32: dispatch(std::integral_constant<WeightFormat, WeightFormat::SQ4H_G32>{}); break;
         default: return false;
     }
     return true;
@@ -807,6 +866,7 @@ bool launch_hc_up_collapse_q8(
 //    computes grouped RMSNorm(res_hc, next_norm_w) -> xn_f32 + xn_q8 in ONE pass!
 //    Eliminates 79 kernel launches & 79 full res_hc [M, 8192] global round-trips!
 // ============================================================================
+template <bool FWHT>
 __global__ void hc_combine_rmsnorm_q8_kernel(
     float*       __restrict__ res_hc,
     const float* __restrict__ sublayer_out,
@@ -873,6 +933,7 @@ __global__ void hc_combine_rmsnorm_q8_kernel(
             int32_t idx = (g << 5) + lane;
             float v = r_reg[it] * inv_rms * w_row[idx];
             x_row[idx] = v;
+            if constexpr (FWHT) v = fwht32_wave(v, lane);
 
             float amax  = hc_w32_max(fabsf(v));
             float sc    = amax * (1.0f / 127.0f);
@@ -893,6 +954,7 @@ __global__ void hc_combine_rmsnorm_q8_kernel(
             int32_t idx = (g << 5) + lane;
             float v = r_row[idx] * inv_rms * w_row[idx];
             x_row[idx] = v;
+            if constexpr (FWHT) v = fwht32_wave(v, lane);
 
             float amax  = hc_w32_max(fabsf(v));
             float sc    = amax * (1.0f / 127.0f);
@@ -914,13 +976,21 @@ __global__ void hc_combine_rmsnorm_q8_kernel(
 void launch_hc_combine_rmsnorm_q8(
     float* res_hc, const float* sublayer_out, const float* inject_scaled,
     const float* next_norm_w, float* xn_f32, ActQ8 xn_q8,
-    int32_t M, int32_t H, int32_t hc_count, float eps, hipStream_t stream)
+    int32_t M, int32_t H, int32_t hc_count, float eps, hipStream_t stream, bool fwht)
 {
-    hipLaunchKernelGGL(
-        hc_combine_rmsnorm_q8_kernel, dim3(hc_count, M), dim3(256), 0, stream,
-        res_hc, sublayer_out, inject_scaled, next_norm_w, xn_f32,
-        xn_q8.qs, reinterpret_cast<__half*>(xn_q8.d), reinterpret_cast<__half2*>(xn_q8.sum16),
-        M, H, hc_count, eps);
+    if (fwht) {
+        hipLaunchKernelGGL(
+            (hc_combine_rmsnorm_q8_kernel<true>), dim3(hc_count, M), dim3(256), 0, stream,
+            res_hc, sublayer_out, inject_scaled, next_norm_w, xn_f32,
+            xn_q8.qs, reinterpret_cast<__half*>(xn_q8.d), reinterpret_cast<__half2*>(xn_q8.sum16),
+            M, H, hc_count, eps);
+    } else {
+        hipLaunchKernelGGL(
+            (hc_combine_rmsnorm_q8_kernel<false>), dim3(hc_count, M), dim3(256), 0, stream,
+            res_hc, sublayer_out, inject_scaled, next_norm_w, xn_f32,
+            xn_q8.qs, reinterpret_cast<__half*>(xn_q8.d), reinterpret_cast<__half2*>(xn_q8.sum16),
+            M, H, hc_count, eps);
+    }
 }
 
 // ============================================================================

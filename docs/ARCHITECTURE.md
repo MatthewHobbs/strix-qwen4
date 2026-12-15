@@ -47,10 +47,12 @@ Model geometry (`Qwen/Qwen4-35B-A3B`, 40 backbone layers + 1 built-in `blk.40` M
 
 ## 2. Engine Architecture & Key `gfx1151` Optimizations
 
-1. **Wave32-Native SoA Quantization Formats (`SQ8_G32`, `SQ4A_G32`, `SQ5A_G32`, `SQ6_G16`):**
-   - Repacked once on 32 Zen 5 OpenMP threads from GGUF in **~3.5 s** with zero legacy struct padding.
+1. **Wave32-Native Compact SoA Quantization Formats (`SQ8_G32`, `SQ4A_G32`, `SQ5A_G32`, `SQ6_G16`, `SQ4H_G32`):**
+   - Repacked once on 32 Zen 5 OpenMP threads from GGUF in **~4.1 s** (`24.67 GB` lossless GPU weights, `-2.07 GB` vs expanded FP16 scales) with zero legacy struct padding.
+   - **Compact Super-Block Scale Packing + Wave8 Cooperative `shfl` Broadcast:** `SQ4A_G32` (4.50 bpw) and `SQ5A_G32` (5.50 bpw) pack each 256-element super-block's 8 pairs of 6-bit `(sc, mn)` + FP16 `(d, dmin)` into 16 bytes (`uint4`), loaded via 4-byte `global_load_b32` + single-cycle `__shfl(..., 8)` (`load_unpack_k4_scale_w8`) for 4× lower VMEM return pressure and exact FP32 `d * sc` (zero FP16 pre-multiply rounding); `SQ6_G16` (6.5625 bpw) stores raw `int8_t[16]` + FP16 `d_super` (`unpack_k6_scale`).
    - Contiguous 128-bit `uint4` loads across Wave32 aligned directly to `v_dot4_i32_iu8` and `v_wmma_i32_16x16x16_iu8_w32` (zero FP32 dequant in inner dot loops).
    - SWAR 5-bit high-bit expansion (`((m * 0x02040810u) & 0x10101010u)`) unpacks 4 high bits of `SQ5A_G32` in 2 VALU ops.
+   - **Opt-in HIGGS Hadamard 4-bit (`--higgs-w4`, `SQ4H_G32`, 4.50 bpw):** Applies exact 5-cycle Wave32 Walsh-Hadamard rotation (`fwht32_wave`) fused directly into `RMSNorm`/`QuantAct`/`HyperConn` epilogues, paired with 3-iteration LSQ Lloyd-Max Gaussian 16-level sign-magnitude weights `{±6, ±18, ±31, ±44, ±58, ±75, ±96, ±127}` decoded in 5 cycles purely in registers via hardware `v_perm_b32` (`decode_higgs4_x4`, zero LDS, zero branches). Applied strictly to large `Q8_0` dense backbone projections while keeping MoE routed/shared experts, `blk.40` MTP, QSA K/V, `output_hc`, and `lm_head` 100% lossless (`mean ΔNLL = +0.005`).
 
 2. **Peak-BW Decode & Verify GEMV (`src/kernels/gemv_dot4.hip`):**
    - 2-lanes/group contiguous 512B `uint4` loads, power-of-2 channel swizzle, `WPR = 2/4` multi-wave Split-K, Half-Wave `K=256`, paired multi-token (`M_BATCH = 1..8`) VGPR weight reuse, and explicit `fmaf` chains (**0 VGPR spills**).
@@ -66,7 +68,7 @@ Model geometry (`Qwen/Qwen4-35B-A3B`, 40 backbone layers + 1 built-in `blk.40` M
    - `M`-aware dispatch (`narrow_n` only when `grid_large < 64`) + coalesced 16-thread `float4` FP16 loaders + 256B per-M-tile DRAM-channel K-stagger eliminate 3.2–4.1× power-of-2 stride bank conflicts on `hc_down`, `router`, and `idx_q`.
 
 5. **Fused HyperConnections (`src/kernels/hyper_conn.hip`):**
-   - Decode (`M <= 8`): Fused `hc_combine_rmsnorm_q8` (eliminating 79 launches & 79 `res_hc` DRAM round-trips) + `hc_up_collapse_hw_q8` (zero `buf_gate_hc_` DRAM traffic).
+   - Decode (`M <= 8`): Fused `hc_combine_rmsnorm_q8` (eliminating 79 launches & 79 `res_hc` DRAM round-trips) + `hc_up_collapse_hw_q8` with 4-stream parallel `uint4` weight prefetch and register-cached `lo_q8` activations (zero `buf_gate_hc_` DRAM traffic).
    - Prefill (`M > 8`): `64×128` (`2×4` warps, `BK=128`, L2 swizzle, stream-channel stagger, `30.6 KB` LDS, **0 VGPR spills**) `hc_up_collapse_wmma_q8` fusing `W_up`, `sigmoid(gate)*xn`, 4-stream mean collapse, and direct `ActQ8` quantization.
 
 6. **Dual-Path Gated DeltaNet (`src/kernels/gated_deltanet.hip`):**
@@ -82,7 +84,7 @@ Model geometry (`Qwen/Qwen4-35B-A3B`, 40 backbone layers + 1 built-in `blk.40` M
 
 8. **Confidence-Gated Adaptive Speculation (`--mtp auto` & `--dflash2-block auto`, default) + Fixed `--hip-graph`:**
    - **1-Pass Exact Online-Softmax Argmax (`src/kernels/quant_act.hip`):** Computes exact `p_top1 = 1 / sum_j exp(v_j - max)` in the same single scan over logits (zero extra DRAM reads).
-   - **Adaptive MTP (`--mtp auto`, default):** Drift-calibrated cumulative-probability optimal stopping (`P_cum >= clamp(3.35 * live_tok_per_ms, 0.36, 0.56)`, `K ∈ [1..6]`) automatically drafts `K=1..2` on hard reasoning branches and stretches to `K=5..6` on structured code/JSON—beating fixed `--mtp 3` and `--mtp 5` across **all 5 real-world workloads** with 100% lossless target parity.
+   - **Adaptive MTP (`--mtp auto`, default):** Empirically calibrated cumulative-probability optimal stopping (`K ∈ [1..7]`, live `mtp_cal ∈ [0.78, 0.96]` tracking acceptance rate, `P_cum >= clamp(3.35 * live_tok_per_ms, 0.36, 0.56)`) automatically drafts `K=1..2` on hard reasoning branches and stretches to `K=7` (`M=8` single-pass verify, `7.73 / 8.0` mean accepted length) on structured JSON/code—delivering **101.2–185.8 tok/s lossless** (**123.5 tok/s** 6-workload geomean, `+16.5%` over prior baseline) with 100% lossless target parity.
    - **Adaptive DFlash2 (`--dflash2-block auto`, default):** Dynamically adapts block size `B ∈ {4, 6, 8}` based on live EMA acceptance, eliminating the `B=8` MoE verify penalty on hard prose (`+25–33%`) while hitting `7.73 / 8.00` tok/step (**194.3 tok/s lossless / 225.4 tok/s `--turbo-w4`**) on structured JSON.
    - **Lossless Hot+Context Draft Vocabulary (`--draft-vocab 32768`) + W4 Draft Head:** Zero extra weight RAM, padded for fixed-size HIP Graph capture. Empirically on ROCm 7.17 / `gfx1151`, Linux HSA user-mode AQL rings already overlap eager async kernel dispatch with DRAM streaming (`~0.2–1.0 ms` faster than `hipGraphLaunch`), so eager remains default with `--hip-graph` fully supported and bit-exact.
 
@@ -110,21 +112,30 @@ Model geometry (`Qwen/Qwen4-35B-A3B`, 40 backbone layers + 1 built-in `blk.40` M
 | `N = 8192` (Synthetic, Sparse QSA) | ~9,500 ms (~860 tok/s) | **5,503.1 ms (1,488.6 tok/s)** | **1.73×** |
 | `N = 9288` (W2 Real Doc, Sparse QSA) | 11,058.4 ms (839.9 tok/s) | **6,491.9 ms (1,430.7 tok/s)** | **1.70×** |
 
-### C. Full 5-Workload Real-World & Long-Context Suite (`bench/bench_realworld.sh`)
+### C. Full 6-Workload Real-World & Long-Context Suite (`bench/bench_realworld.sh`)
 
-Measured on local **AMD Ryzen AI Max+ 395** (lossless `UD-Q4_K_XL` + 20B Engram + 32K+1K DraftVocab; **100% identical greedy FNV-1a hashes** verified across Raw, MTP-auto, MTP-3, and DFlash2-auto on every single workload, including 6.6K and 9.3K sparse QSA long context):
+Measured on local **AMD Ryzen AI Max+ 395** (`UD-Q4_K_XL` `24.67 GB` lossless GPU weights + 20B Engram + 32K+1K DraftVocab; **100% bit-exact greedy FNV-1a hash parity** verified between `--mtp 0` and `--mtp auto` across all 6 workloads):
 
-| Workload | Input Ctx | Raw (`--mtp 0`) | **MTP-3 (Lossless)** | **MTP-auto (Lossless)** | **DFlash2-auto (Lossless)** | **Best `--turbo-w4`** | Verified Lossless Hash (4/4 Exact) |
+| Workload | Input Ctx | Raw (`--mtp 0`, Lossless) | **MTP-auto (Greedy, Lossless)** | **MTP-auto (`T=1.0`, Lossless)** | Raw (`--mtp 0`, `--higgs-w4`) | **MTP-auto (`T=1.0`, `--higgs-w4`)** | Verified Lossless Hash (`--mtp 0` == `auto`) |
 |---|---:|---:|---:|---:|---:|---:|:---:|
-| **W1: Long HIP Code Audit** | 6,605 tok | 51.55 tok/s | 90.61 tok/s (`2.81`) | **96.84 tok/s** (`3.20`) | 82.07 tok/s (`2.92`) | **99.13 tok/s** (`MTP-auto`) | `0x2f5e310bcc9e0bac` |
-| **W2: Long Doc Needle Q&A** | 9,288 tok | 51.36 tok/s | 106.82 tok/s (`3.31`) | **117.89 tok/s** (`4.19`) | 86.64 tok/s (`3.21`) | **146.52 tok/s** (`MTP-auto`) | `0x3b8dd6ba2b39852c` |
-| **W3: `--think` Reasoning** | 116 tok | 53.07 tok/s | 101.93 tok/s (`2.95`) | **106.45 tok/s** (`3.27`) | 104.17 tok/s (`3.51`) | **119.85 tok/s** (`MTP-auto`) | `0x56e33b2a20f11311` |
-| **W4: C++20 SPSC Codegen** | 69 tok | 53.27 tok/s | 92.76 tok/s (`2.72`) | **96.49 tok/s** (`2.94`) | 82.38 tok/s (`2.67`) | **114.58 tok/s** (`MTP-auto`) | `0xc02c6209da880354` |
-| **W5: Structured JSON** | 81 tok | 53.19 tok/s | 132.05 tok/s (`3.95`) | **150.00 tok/s** (`5.06`) | **194.27 tok/s** (`7.73`) | **225.39 tok/s** (`DF2-auto`) | `0x997247a1c135f333` |
+| **W1: Long HIP Code Audit** | 6,605 tok | 46.84 tok/s | **103.42 tok/s** (`3.56`) | 67.92 tok/s (`2.67`) | **60.57 tok/s** | **74.63 tok/s** (`2.75`) | `0xa84e58a31b5124cd` |
+| **W2: Long Doc Needle Q&A** | 9,288 tok | 51.55 tok/s | **128.99 tok/s** (`5.11`) | **117.61 tok/s** (`5.00`) | **60.39 tok/s** | 90.58 tok/s (`3.49`) | `0xde540c0347a2a776` |
+| **W3: `--think` Reasoning** | 116 tok | 50.55 tok/s | **101.19 tok/s** (`3.17`) | 80.08 tok/s (`3.21`) | **62.62 tok/s** | **91.73 tok/s** (`3.19`) | `0x0dee4b78ef4e0c4a` |
+| **W4: C++20 SPSC Codegen** | 69 tok | 51.81 tok/s | **103.01 tok/s** (`3.19`) | 79.52 tok/s (`3.02`) | **62.77 tok/s** | **86.63 tok/s** (`3.02`) | `0x8b497a8c5829794d` |
+| **W5: Structured JSON** | 81 tok | 54.26 tok/s | **185.80 tok/s** (`7.73`) | 184.21 tok/s (`7.76`) | **62.74 tok/s** | **192.88 tok/s** (`7.73`) | `0x997247a1c135f333` |
+| **W6: HIP Kernel Edit (`omp`)** | 2,436 tok | 52.95 tok/s | **136.80 tok/s** (`5.29`) | 120.74 tok/s (`4.81`) | **61.09 tok/s** | **151.75 tok/s** (`6.27`) | `0x8a9ed943a383e504` |
+| **6-Workload Geomean** | — | **51.27 tok/s** | **123.51 tok/s** | **102.63 tok/s** | **61.69 tok/s** | **108.51 tok/s** | **6/6 Exact** |
 
-### D. Practical Recommendation on Strix Halo (`240.6 GB/s` LPDDR5X-8000)
-- **General-Purpose / Long-Context / Reasoning / Code (Default):** **`--mtp auto`** (built-in `blk.40` with online-softmax optimal stopping) — strictly beats fixed `--mtp 3` and `--mtp 5` across all 5 workloads, requires zero external draft weights, attends across the full QSA sparse KV cache beyond 2,048 tokens, and delivers **96.5–150.0 tok/s lossless** (**99.1–176.2 tok/s `--turbo-w4`**).
-- **High-Predictability Structured / JSON / Tool-Calling / Boilerplate:** **`--dflash2 <dir> --dflash2-block auto --dflash2-quant sq4`** — parallel 5-layer block drafting breaks past MTP's sequential draft ceiling (`7.73 / 8.00` tok/step) to hit **194.3 tok/s lossless** (**225.4 tok/s `--turbo-w4`**) while adaptive `B ∈ {4, 6, 8}` protects hard-prompt throughput (`+25–33%` vs fixed `B=8`).
+### D. Evaluated Research Techniques & Objective Quality (`--eval-ppl 256`, `M=6`)
+| Technique | W1 Code PPL | W2 Prose PPL | Mean ΔNLL | Verdict |
+|---|---:|---:|---:|---|
+| **Lossless `UD-Q4_K_XL` + Compact Scales + Calibrated `MTP-auto`** | **28.87** | **14.71** | `0.000` | **Promoted (Default ON)** — `-2.07 GB`, `+16.5%` greedy / `+8.1%` `T=1.0` |
+| **HIGGS Hadamard 4-bit (`--higgs-w4`, `SQ4H_G32` on `Q8_0` dense)** | **29.77** | **14.42** | `+0.005` | **Promoted (Opt-in)** — `+20.3%` raw (`61.7`), `+5.7%` `T=1.0` (`108.5`) |
+| Naive All-Layer 4-bit (`--turbo-w4`) | 36.53 | 15.69 | `+0.150` | Kept legacy opt-in (superseded on quality+speed by `--higgs-w4`) |
+| MoE-Spec Verification Expert Budgeting (`B=28/24/20`) | 30.85–35.80 | 14.60–17.24 | `+0.029–0.187` | **Rejected & removed** (`+5–7%` slower + degraded PPL) |
+| Hybrid N-Gram Suffix-Lookup Drafting | 28.87 | 14.71 | `0.000` | **Rejected & removed** (`121.1 → 109.8 tok/s`; 19–49% accept vs `blk.40` 62–98%) |
+| DFloat11 / ZipServ Entropy Coding on GGUF | — | — | — | **Rejected** (Shannon entropy 7.3–7.6/8, 5.8/6, 3.85/4 bpw -> <5% headroom) |
+| Smaller Draft Vocab (`16K` / `24K` vs `32K`) | 28.87 | 14.71 | `0.000` | **Rejected** (`118.9` vs `123.5 tok/s`; `32K+1K` stays optimal) |
 
 ---
 

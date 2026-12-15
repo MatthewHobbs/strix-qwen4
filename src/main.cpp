@@ -19,13 +19,15 @@ static void print_usage(const char* prog) {
            "  -n, --max-tokens <int>     Max new tokens to generate (default: 128)\n"
            "  -c, --ctx <int>            Max context length (default: 8192; 262144 recommended for server)\n"
            "  -b, --batch <int>          Max prefill chunk size (default: 2048)\n"
-           "  --mtp <int|auto>           MTP draft tokens K (0 = disable, auto = confidence-gated 1..6, default: auto)\n"
+           "  --mtp <int|auto>           MTP draft tokens K (0 = disable, auto = confidence-gated 1..7, default: auto)\n"
            "  --dflash2 <dir>            Enable DFlash2 block-diffusion drafter from directory\n"
            "  --dflash2-block <int|auto> Override DFlash2 block size (2..8 or auto, default: auto)\n"
            "  --dflash2-quant <fmt>      DFlash2 weight format: sq8 (default), sq4, or f16\n"
            "  --draft-vocab <int>        Lossless hot+context draft vocab size (default: 32768, 0=full 248K)\n"
            "  --no-draft-lm-w4           Use full precision lm_head during MTP/DFlash2 drafting\n"
-           "  --turbo-w4                 Re-quantize dense Q8_0 layers to SQ4A_G32 for max tok/s\n"
+           "  --higgs-w4                 HIGGS FWHT_32 Hadamard + Lloyd-Max 4-bit on dense Q8_0 backbone layers (keeps MoE, MTP & lm_head lossless!)\n"
+           "  --turbo-w4                 Re-quantize all layers to SQ4A_G32 for peak tok/s\n"
+           "  --eval-ppl <int>           Evaluate cross-entropy NLL & Perplexity on first N prompt tokens (chunks of 6)\n"
            "  --no-engram                Disable 20B Engram PLE table\n"
            "  --hip-graph                Capture 40-layer decode/MTP passes into HIP Graphs\n"
            "  --think                    Enable <think> chain-of-thought mode\n"
@@ -56,6 +58,7 @@ int main(int argc, char** argv) {
     std::string prompt_file;
     int32_t max_tokens = 128;
     int32_t bench_prefill_n = 0;
+    int32_t eval_ppl_n = 0;
     bool enable_think = false;
     bool raw_prompt = false;
     bool quiet = false;
@@ -82,7 +85,9 @@ int main(int argc, char** argv) {
         else if (a == "--draft-vocab" && i + 1 < argc) opts.draft_vocab = std::atoi(argv[++i]);
         else if (a == "--full-draft-vocab") opts.draft_vocab = 0;
         else if (a == "--no-draft-lm-w4") opts.draft_lm_w4 = false;
+        else if (a == "--higgs-w4") opts.higgs_w4 = true;
         else if (a == "--turbo-w4") opts.turbo_w4 = true;
+        else if (a == "--eval-ppl" && i + 1 < argc) eval_ppl_n = std::atoi(argv[++i]);
         else if (a == "--no-engram") opts.use_engram = false;
         else if (a == "--hip-graph") opts.use_hip_graph = true;
         else if (a == "--no-graph") opts.use_hip_graph = false;
@@ -149,6 +154,14 @@ int main(int argc, char** argv) {
         prompt_ids = engine.tokenizer().encode(prompt);
     } else {
         prompt_ids = engine.tokenizer().encode_chat(prompt, "", enable_think);
+    }
+
+    if (eval_ppl_n > 0) {
+        if ((int32_t)prompt_ids.size() > eval_ppl_n) prompt_ids.resize((size_t)eval_ppl_n);
+        auto pr = engine.eval_perplexity(prompt_ids, 6);
+        printf("  PPL_EVAL: tokens=%d | NLL=%.5f | PPL=%.4f | time=%.1f ms\n",
+               pr.n_tokens, pr.nll, pr.ppl, pr.ms);
+        return 0;
     }
 
     if (!quiet) {

@@ -459,16 +459,17 @@ void launch_moe_router_topk(
 // ============================================================================
 template <WeightFormat FMT, int NT_CAP>
 __device__ __forceinline__ void dot_gate_up_wpr2(
-    const uint8_t* g_qs_base, const uint8_t* g_qh_base, const uint8_t* g_sc_base,
-    size_t g_sqs, size_t g_sqh, size_t g_ssc,
-    const uint8_t* u_qs_base, const uint8_t* u_qh_base, const uint8_t* u_sc_base,
-    size_t u_sqs, size_t u_sqh, size_t u_ssc,
+    const uint8_t* g_qs_base, const uint8_t* g_qh_base, const uint8_t* g_sc_base, const uint8_t* g_ds_base,
+    size_t g_sqs, size_t g_sqh, size_t g_ssc, size_t g_sds,
+    const uint8_t* u_qs_base, const uint8_t* u_qh_base, const uint8_t* u_sc_base, const uint8_t* u_ds_base,
+    size_t u_sqs, size_t u_sqh, size_t u_ssc, size_t u_sds,
     int32_t expert, int32_t row, int32_t K,
     const uint4* x_u4_base, const __half* x_d_base, const __half2* x_s_base,
     const int32_t* tok_list, int32_t n_toks,
     float g_acc[NT_CAP], float u_acc[NT_CAP], int32_t lstart)
 {
     const int32_t n_groups = K >> 5;
+    const int32_t n_sb     = K >> 8;
     const int32_t u4_str   = K >> 4;
     #pragma unroll
     for (int t = 0; t < NT_CAP; ++t) { g_acc[t] = 0.0f; u_acc[t] = 0.0f; }
@@ -515,10 +516,10 @@ __device__ __forceinline__ void dot_gate_up_wpr2(
             });
         }
     } else if constexpr (FMT == WeightFormat::SQ4A_G32) {
-        const uint4*   gr  = reinterpret_cast<const uint4*>(g_qs_base + (size_t)expert * g_sqs)   + (size_t)row * n_groups;
-        const __half2* gsm = reinterpret_cast<const __half2*>(g_sc_base + (size_t)expert * g_ssc) + (size_t)row * n_groups;
-        const uint4*   ur  = reinterpret_cast<const uint4*>(u_qs_base + (size_t)expert * u_sqs)   + (size_t)row * n_groups;
-        const __half2* usm = reinterpret_cast<const __half2*>(u_sc_base + (size_t)expert * u_ssc) + (size_t)row * n_groups;
+        const uint4* gr  = reinterpret_cast<const uint4*>(g_qs_base + (size_t)expert * g_sqs) + (size_t)row * n_groups;
+        const uint4* gsb = reinterpret_cast<const uint4*>(g_sc_base + (size_t)expert * g_ssc) + (size_t)row * n_sb;
+        const uint4* ur  = reinterpret_cast<const uint4*>(u_qs_base + (size_t)expert * u_sqs) + (size_t)row * n_groups;
+        const uint4* usb = reinterpret_cast<const uint4*>(u_sc_base + (size_t)expert * u_ssc) + (size_t)row * n_sb;
 
         const bool    pow2  = (n_groups & (n_groups - 1)) == 0;
         const int32_t swz   = pow2 ? (((row & 1) << 5) & (n_groups - 1)) : 0;
@@ -527,7 +528,8 @@ __device__ __forceinline__ void dot_gate_up_wpr2(
         for (int32_t gi = lstart; gi < n_groups; gi += 64) {
             int32_t g = (gi + swz) & smask;
             uint4 wg = gr[g], wu = ur[g];
-            float2 sg = __half22float2(gsm[g]), su = __half22float2(usm[g]);
+            float2 sg = load_unpack_k4_scale_w8(&gsb[g >> 3], g & 7);
+            float2 su = load_unpack_k4_scale_w8(&usb[g >> 3], g & 7);
 
             // Low-VGPR decode: unpack gate, dot, then unpack up into same registers!
             step_nt([&](int t, int32_t mt) __attribute__((always_inline)) {
@@ -561,10 +563,10 @@ __device__ __forceinline__ void dot_gate_up_wpr2(
     } else if constexpr (FMT == WeightFormat::SQ5A_G32) {
         const uint4*    gql = reinterpret_cast<const uint4*>(g_qs_base + (size_t)expert * g_sqs)    + (size_t)row * n_groups;
         const uint32_t* gqh = reinterpret_cast<const uint32_t*>(g_qh_base + (size_t)expert * g_sqh) + (size_t)row * n_groups;
-        const __half2*  gsm = reinterpret_cast<const __half2*>(g_sc_base + (size_t)expert * g_ssc)  + (size_t)row * n_groups;
+        const uint4*    gsb = reinterpret_cast<const uint4*>(g_sc_base + (size_t)expert * g_ssc)    + (size_t)row * n_sb;
         const uint4*    uql = reinterpret_cast<const uint4*>(u_qs_base + (size_t)expert * u_sqs)    + (size_t)row * n_groups;
         const uint32_t* uqh = reinterpret_cast<const uint32_t*>(u_qh_base + (size_t)expert * u_sqh) + (size_t)row * n_groups;
-        const __half2*  usm = reinterpret_cast<const __half2*>(u_sc_base + (size_t)expert * u_ssc)  + (size_t)row * n_groups;
+        const uint4*    usb = reinterpret_cast<const uint4*>(u_sc_base + (size_t)expert * u_ssc)    + (size_t)row * n_sb;
 
         const bool    pow2  = (n_groups & (n_groups - 1)) == 0;
         const int32_t swz   = pow2 ? (((row & 1) << 5) & (n_groups - 1)) : 0;
@@ -574,7 +576,8 @@ __device__ __forceinline__ void dot_gate_up_wpr2(
             int32_t g = (gi + swz) & smask;
             uint4 wg = gql[g], wu = uql[g];
             uint32_t hg = gqh[g], hu = uqh[g];
-            float2 sg = __half22float2(gsm[g]), su = __half22float2(usm[g]);
+            float2 sg = load_unpack_k4_scale_w8(&gsb[g >> 3], g & 7);
+            float2 su = load_unpack_k4_scale_w8(&usb[g >> 3], g & 7);
 
             step_nt([&](int t, int32_t mt) __attribute__((always_inline)) {
                 uint4 x0 = x_u4_base[(size_t)mt * u4_str + g * 2 + 0];
@@ -621,12 +624,14 @@ __device__ __forceinline__ void dot_gate_up_wpr2(
             });
         }
     } else if constexpr (FMT == WeightFormat::SQ6_G16) {
-        const uint4*   gql = reinterpret_cast<const uint4*>(g_qs_base + (size_t)expert * g_sqs)   + (size_t)row * n_groups;
-        const uint2*   gqh = reinterpret_cast<const uint2*>(g_qh_base + (size_t)expert * g_sqh)   + (size_t)row * n_groups;
-        const __half2* gsc = reinterpret_cast<const __half2*>(g_sc_base + (size_t)expert * g_ssc) + (size_t)row * n_groups;
-        const uint4*   uql = reinterpret_cast<const uint4*>(u_qs_base + (size_t)expert * u_sqs)   + (size_t)row * n_groups;
-        const uint2*   uqh = reinterpret_cast<const uint2*>(u_qh_base + (size_t)expert * u_sqh)   + (size_t)row * n_groups;
-        const __half2* usc = reinterpret_cast<const __half2*>(u_sc_base + (size_t)expert * u_ssc) + (size_t)row * n_groups;
+        const uint4*    gql = reinterpret_cast<const uint4*>(g_qs_base + (size_t)expert * g_sqs)    + (size_t)row * n_groups;
+        const uint2*    gqh = reinterpret_cast<const uint2*>(g_qh_base + (size_t)expert * g_sqh)    + (size_t)row * n_groups;
+        const uint16_t* gsc = reinterpret_cast<const uint16_t*>(g_sc_base + (size_t)expert * g_ssc) + (size_t)row * n_groups;
+        const __half*   gds = reinterpret_cast<const __half*>(g_ds_base + (size_t)expert * g_sds)   + (size_t)row * n_sb;
+        const uint4*    uql = reinterpret_cast<const uint4*>(u_qs_base + (size_t)expert * u_sqs)    + (size_t)row * n_groups;
+        const uint2*    uqh = reinterpret_cast<const uint2*>(u_qh_base + (size_t)expert * u_sqh)    + (size_t)row * n_groups;
+        const uint16_t* usc = reinterpret_cast<const uint16_t*>(u_sc_base + (size_t)expert * u_ssc) + (size_t)row * n_groups;
+        const __half*   uds = reinterpret_cast<const __half*>(u_ds_base + (size_t)expert * u_sds)   + (size_t)row * n_sb;
 
         const bool    pow2  = (n_groups & (n_groups - 1)) == 0;
         const int32_t swz   = pow2 ? (((row & 1) << 5) & (n_groups - 1)) : 0;
@@ -636,7 +641,8 @@ __device__ __forceinline__ void dot_gate_up_wpr2(
             int32_t g = (gi + swz) & smask;
             uint4 wg = gql[g], wu = uql[g];
             uint2 hg = gqh[g], hu = uqh[g];
-            float2 sg = __half22float2(gsc[g]), su = __half22float2(usc[g]);
+            float2 sg = unpack_k6_scale(gsc[g], gds[g >> 3]);
+            float2 su = unpack_k6_scale(usc[g], uds[g >> 3]);
 
             step_nt([&](int t, int32_t mt) __attribute__((always_inline)) {
                 uint4 x0 = x_u4_base[(size_t)mt * u4_str + g * 2 + 0];
@@ -686,8 +692,8 @@ __device__ __forceinline__ void dot_gate_up_wpr2(
 // Half-Wave 16-lane/row 128-bit uint4 Dot for K=512 (2 rows per Wave32 = 512B!)
 template <WeightFormat FMT, int MAX_T>
 __device__ __forceinline__ void dot_row_k512_hw(
-    const uint8_t* w_qs_base, const uint8_t* w_qh_base, const uint8_t* w_sc_base,
-    size_t stride_qs, size_t stride_qh, size_t stride_sc,
+    const uint8_t* w_qs_base, const uint8_t* w_qh_base, const uint8_t* w_sc_base, const uint8_t* w_ds_base,
+    size_t stride_qs, size_t stride_qh, size_t stride_sc, size_t stride_ds,
     int32_t expert, int32_t row,
     const uint4* x_u4_base, const __half* x_d_base, const __half2* x_s_base,
     const int32_t* row_list, int32_t n_toks,
@@ -727,14 +733,14 @@ __device__ __forceinline__ void dot_row_k512_hw(
                               (float)d0 * (s0 * __half2float(x_d_base[(size_t)r * 16 + (sub >> 1)])));
         });
     } else if constexpr (FMT == WeightFormat::SQ4A_G32) {
-        const uint4*   w_row  = reinterpret_cast<const uint4*>(w_qs_base + (size_t)expert * stride_qs)   + (size_t)row * 16;
-        const __half2* sm_row = reinterpret_cast<const __half2*>(w_sc_base + (size_t)expert * stride_sc) + (size_t)row * 16;
+        const uint4* w_row  = reinterpret_cast<const uint4*>(w_qs_base + (size_t)expert * stride_qs) + (size_t)row * 16;
+        const uint4* sb_row = reinterpret_cast<const uint4*>(w_sc_base + (size_t)expert * stride_sc) + (size_t)row * 2;
         uint4 w = w_row[sub];
         uint32_t u0 =  w.x       & 0x0F0F0F0Fu, u1 = (w.x >> 4) & 0x0F0F0F0Fu;
         uint32_t u2 =  w.y       & 0x0F0F0F0Fu, u3 = (w.y >> 4) & 0x0F0F0F0Fu;
         uint32_t u4 =  w.z       & 0x0F0F0F0Fu, u5 = (w.z >> 4) & 0x0F0F0F0Fu;
         uint32_t u6 =  w.w       & 0x0F0F0F0Fu, u7 = (w.w >> 4) & 0x0F0F0F0Fu;
-        float2 sm = __half22float2(sm_row[sub]);
+        float2 sm = load_unpack_k4_scale_w8(&sb_row[sub >> 3], sub & 7);
         step_nt([&](int t, int32_t r) __attribute__((always_inline)) {
             uint4 x0 = x_u4_base[(size_t)r * 32 + sub * 2 + 0];
             uint4 x1 = x_u4_base[(size_t)r * 32 + sub * 2 + 1];
@@ -753,7 +759,7 @@ __device__ __forceinline__ void dot_row_k512_hw(
     } else if constexpr (FMT == WeightFormat::SQ5A_G32) {
         const uint4*    ql_row = reinterpret_cast<const uint4*>(w_qs_base + (size_t)expert * stride_qs)    + (size_t)row * 16;
         const uint32_t* qh_row = reinterpret_cast<const uint32_t*>(w_qh_base + (size_t)expert * stride_qh) + (size_t)row * 16;
-        const __half2*  sm_row = reinterpret_cast<const __half2*>(w_sc_base + (size_t)expert * stride_sc)  + (size_t)row * 16;
+        const uint4*    sb_row = reinterpret_cast<const uint4*>(w_sc_base + (size_t)expert * stride_sc)    + (size_t)row * 2;
         uint4 w = ql_row[sub];
         uint32_t h32 = qh_row[sub];
         uint32_t u0 = ( w.x       & 0x0F0F0F0Fu) | ((((h32 >>  0) & 0xFu) * 0x02040810u) & 0x10101010u);
@@ -764,7 +770,7 @@ __device__ __forceinline__ void dot_row_k512_hw(
         uint32_t u5 = ((w.z >> 4) & 0x0F0F0F0Fu) | ((((h32 >> 20) & 0xFu) * 0x02040810u) & 0x10101010u);
         uint32_t u6 = ( w.w       & 0x0F0F0F0Fu) | ((((h32 >> 24) & 0xFu) * 0x02040810u) & 0x10101010u);
         uint32_t u7 = ((w.w >> 4) & 0x0F0F0F0Fu) | ((((h32 >> 28) & 0xFu) * 0x02040810u) & 0x10101010u);
-        float2 sm = __half22float2(sm_row[sub]);
+        float2 sm = load_unpack_k4_scale_w8(&sb_row[sub >> 3], sub & 7);
         step_nt([&](int t, int32_t r) __attribute__((always_inline)) {
             uint4 x0 = x_u4_base[(size_t)r * 32 + sub * 2 + 0];
             uint4 x1 = x_u4_base[(size_t)r * 32 + sub * 2 + 1];
@@ -781,9 +787,10 @@ __device__ __forceinline__ void dot_row_k512_hw(
             out_acc[t] = fmaf((float)dot, sm.x * xd, -sm.y * (s16.x + s16.y));
         });
     } else if constexpr (FMT == WeightFormat::SQ6_G16) {
-        const uint4*   ql_row = reinterpret_cast<const uint4*>(w_qs_base + (size_t)expert * stride_qs)   + (size_t)row * 16;
-        const uint2*   qh_row = reinterpret_cast<const uint2*>(w_qh_base + (size_t)expert * stride_qh)   + (size_t)row * 16;
-        const __half2* sc_row = reinterpret_cast<const __half2*>(w_sc_base + (size_t)expert * stride_sc) + (size_t)row * 16;
+        const uint4*    ql_row = reinterpret_cast<const uint4*>(w_qs_base + (size_t)expert * stride_qs)    + (size_t)row * 16;
+        const uint2*    qh_row = reinterpret_cast<const uint2*>(w_qh_base + (size_t)expert * stride_qh)    + (size_t)row * 16;
+        const uint16_t* sc_row = reinterpret_cast<const uint16_t*>(w_sc_base + (size_t)expert * stride_sc) + (size_t)row * 16;
+        const __half*   ds_row = reinterpret_cast<const __half*>(w_ds_base + (size_t)expert * stride_ds)   + (size_t)row * 2;
         uint4 w = ql_row[sub];
         uint2 h2 = qh_row[sub];
         uint32_t u0 = ( w.x       & 0x0F0F0F0Fu) | ((h2.x & 0x03030303u) << 4);
@@ -794,7 +801,7 @@ __device__ __forceinline__ void dot_row_k512_hw(
         uint32_t u5 = ((w.z >> 4) & 0x0F0F0F0Fu) | ((h2.y & 0x0C0C0C0Cu) << 2);
         uint32_t u6 = ( w.w       & 0x0F0F0F0Fu) |  (h2.y & 0x30303030u);
         uint32_t u7 = ((w.w >> 4) & 0x0F0F0F0Fu) | ((h2.y & 0xC0C0C0C0u) >> 2);
-        float2 sc = __half22float2(sc_row[sub]);
+        float2 sc = unpack_k6_scale(sc_row[sub], ds_row[sub >> 3]);
         step_nt([&](int t, int32_t r) __attribute__((always_inline)) {
             uint4 x0 = x_u4_base[(size_t)r * 32 + sub * 2 + 0];
             uint4 x1 = x_u4_base[(size_t)r * 32 + sub * 2 + 1];
@@ -897,10 +904,10 @@ __global__ void moe_build_dedup_kernel(
 
 template <WeightFormat FMT_R, WeightFormat FMT_S, int MAX_T>
 __global__ void moe_dedup_gate_up_wpr2_kernel(
-    const uint8_t* g_qs, const uint8_t* g_qh, const uint8_t* g_sc, size_t g_sqs, size_t g_sqh, size_t g_ssc,
-    const uint8_t* u_qs, const uint8_t* u_qh, const uint8_t* u_sc, size_t u_sqs, size_t u_sqh, size_t u_ssc,
-    const uint8_t* sg_qs, const uint8_t* sg_qh, const uint8_t* sg_sc,
-    const uint8_t* su_qs, const uint8_t* su_qh, const uint8_t* su_sc,
+    const uint8_t* g_qs, const uint8_t* g_qh, const uint8_t* g_sc, const uint8_t* g_ds, size_t g_sqs, size_t g_sqh, size_t g_ssc, size_t g_sds,
+    const uint8_t* u_qs, const uint8_t* u_qh, const uint8_t* u_sc, const uint8_t* u_ds, size_t u_sqs, size_t u_sqh, size_t u_ssc, size_t u_sds,
+    const uint8_t* sg_qs, const uint8_t* sg_qh, const uint8_t* sg_sc, const uint8_t* sg_ds,
+    const uint8_t* su_qs, const uint8_t* su_qh, const uint8_t* su_sc, const uint8_t* su_ds,
     const uint4*   __restrict__ x_u4,
     const __half*  __restrict__ x_d,
     const __half2* __restrict__ x_s,
@@ -955,13 +962,13 @@ __global__ void moe_dedup_gate_up_wpr2_kernel(
     float g_acc[MAX_T], u_acc[MAX_T];
     if (slot == 0) {
         dot_gate_up_wpr2<FMT_S, MAX_T>(
-            sg_qs, sg_qh, sg_sc, 0, 0, 0, su_qs, su_qh, su_sc, 0, 0, 0,
+            sg_qs, sg_qh, sg_sc, sg_ds, 0, 0, 0, 0, su_qs, su_qh, su_sc, su_ds, 0, 0, 0, 0,
             0, row, H, x_u4, x_d, x_s, tlist, n_toks, g_acc, u_acc, lstart);
     } else if constexpr (MAX_T > 1) {
         if (n_toks == 1) {
             float g1[1], u1[1];
             dot_gate_up_wpr2<FMT_R, 1>(
-                g_qs, g_qh, g_sc, g_sqs, g_sqh, g_ssc, u_qs, u_qh, u_sc, u_sqs, u_sqh, u_ssc,
+                g_qs, g_qh, g_sc, g_ds, g_sqs, g_sqh, g_ssc, g_sds, u_qs, u_qh, u_sc, u_ds, u_sqs, u_sqh, u_ssc, u_sds,
                 exp_id, row, H, x_u4, x_d, x_s, tlist, 1, g1, u1, lstart);
             if (lane == 0) { sg_p[r_in_blk][half_w][0] = g1[0]; su_p[r_in_blk][half_w][0] = u1[0]; }
             __syncthreads();
@@ -974,7 +981,7 @@ __global__ void moe_dedup_gate_up_wpr2_kernel(
         } else if (n_toks == 2) {
             float g2[2], u2[2];
             dot_gate_up_wpr2<FMT_R, 2>(
-                g_qs, g_qh, g_sc, g_sqs, g_sqh, g_ssc, u_qs, u_qh, u_sc, u_sqs, u_sqh, u_ssc,
+                g_qs, g_qh, g_sc, g_ds, g_sqs, g_sqh, g_ssc, g_sds, u_qs, u_qh, u_sc, u_ds, u_sqs, u_sqh, u_ssc, u_sds,
                 exp_id, row, H, x_u4, x_d, x_s, tlist, 2, g2, u2, lstart);
             if (lane == 0) {
                 sg_p[r_in_blk][half_w][0] = g2[0]; su_p[r_in_blk][half_w][0] = u2[0];
@@ -992,11 +999,11 @@ __global__ void moe_dedup_gate_up_wpr2_kernel(
             return;
         }
         dot_gate_up_wpr2<FMT_R, MAX_T>(
-            g_qs, g_qh, g_sc, g_sqs, g_sqh, g_ssc, u_qs, u_qh, u_sc, u_sqs, u_sqh, u_ssc,
+            g_qs, g_qh, g_sc, g_ds, g_sqs, g_sqh, g_ssc, g_sds, u_qs, u_qh, u_sc, u_ds, u_sqs, u_sqh, u_ssc, u_sds,
             exp_id, row, H, x_u4, x_d, x_s, tlist, n_toks, g_acc, u_acc, lstart);
     } else {
         dot_gate_up_wpr2<FMT_R, 1>(
-            g_qs, g_qh, g_sc, g_sqs, g_sqh, g_ssc, u_qs, u_qh, u_sc, u_sqs, u_sqh, u_ssc,
+            g_qs, g_qh, g_sc, g_ds, g_sqs, g_sqh, g_ssc, g_sds, u_qs, u_qh, u_sc, u_ds, u_sqs, u_sqh, u_ssc, u_sds,
             exp_id, row, H, x_u4, x_d, x_s, tlist, 1, g_acc, u_acc, lstart);
     }
 
@@ -1046,8 +1053,8 @@ __global__ void moe_quantize_inter_q8_kernel(
 //   Writes weighted partial outputs to partial_out[slot_idx * H + row] (MALL-hot, ZERO atomics!)
 template <WeightFormat FMT_R, WeightFormat FMT_S>
 __global__ void moe_decode_down_m1_par_kernel(
-    const uint8_t* d_qs, const uint8_t* d_qh, const uint8_t* d_sc, size_t d_sqs, size_t d_sqh, size_t d_ssc,
-    const uint8_t* sd_qs, const uint8_t* sd_qh, const uint8_t* sd_sc,
+    const uint8_t* d_qs, const uint8_t* d_qh, const uint8_t* d_sc, const uint8_t* d_ds, size_t d_sqs, size_t d_sqh, size_t d_ssc, size_t d_sds,
+    const uint8_t* sd_qs, const uint8_t* sd_qh, const uint8_t* sd_sc, const uint8_t* sd_ds,
     const uint4*   __restrict__ inter_u4,
     const __half*  __restrict__ inter_d,
     const __half2* __restrict__ inter_s,
@@ -1080,7 +1087,7 @@ __global__ void moe_decode_down_m1_par_kernel(
             if (row >= H) return;
             int32_t rlist[1] = { top_k };
             float   acc[1];
-            dot_row_k512_hw<FMT_S, 1>(sd_qs, sd_qh, sd_sc, 0, 0, 0, 0, row, inter_u4, inter_d, inter_s, rlist, 1, acc, sub);
+            dot_row_k512_hw<FMT_S, 1>(sd_qs, sd_qh, sd_sc, sd_ds, 0, 0, 0, 0, 0, row, inter_u4, inter_d, inter_s, rlist, 1, acc, sub);
             if (sub == 0) partial_out[(size_t)top_k * H + row] = shexp_gate[0] * acc[0];
         }
         return;
@@ -1096,7 +1103,7 @@ __global__ void moe_decode_down_m1_par_kernel(
     const int32_t exp_id = topk_ids[s];
     int32_t rlist[1] = { s };
     float   acc[1];
-    dot_row_k512_hw<FMT_R, 1>(d_qs, d_qh, d_sc, d_sqs, d_sqh, d_ssc, exp_id, row, inter_u4, inter_d, inter_s, rlist, 1, acc, sub);
+    dot_row_k512_hw<FMT_R, 1>(d_qs, d_qh, d_sc, d_ds, d_sqs, d_sqh, d_ssc, d_sds, exp_id, row, inter_u4, inter_d, inter_s, rlist, 1, acc, sub);
     if (sub == 0) partial_out[(size_t)s * H + row] = topk_weights[s] * acc[0];
 }
 
@@ -1104,8 +1111,8 @@ __global__ void moe_decode_down_m1_par_kernel(
 //   Writes partial_out[inter_row * H + row] (inter_row = m*(top_k+1) + s) with ZERO atomics!
 template <WeightFormat FMT_R, WeightFormat FMT_S, int MAX_T>
 __global__ void moe_dedup_down_scatter_kernel(
-    const uint8_t* d_qs, const uint8_t* d_qh, const uint8_t* d_sc, size_t d_sqs, size_t d_sqh, size_t d_ssc,
-    const uint8_t* sd_qs, const uint8_t* sd_qh, const uint8_t* sd_sc,
+    const uint8_t* d_qs, const uint8_t* d_qh, const uint8_t* d_sc, const uint8_t* d_ds, size_t d_sqs, size_t d_sqh, size_t d_ssc, size_t d_sds,
+    const uint8_t* sd_qs, const uint8_t* sd_qh, const uint8_t* sd_sc, const uint8_t* sd_ds,
     const uint4*   __restrict__ inter_u4,
     const __half*  __restrict__ inter_d,
     const __half2* __restrict__ inter_s,
@@ -1143,7 +1150,7 @@ __global__ void moe_dedup_down_scatter_kernel(
             int32_t rlist[MAX_T];
             for (int32_t m = 0; m < M; ++m) rlist[m] = m * (top_k + 1) + top_k;
             float acc[MAX_T];
-            dot_row_k512_hw<FMT_S, MAX_T>(sd_qs, sd_qh, sd_sc, 0, 0, 0, 0, row, inter_u4, inter_d, inter_s, rlist, M, acc, sub);
+            dot_row_k512_hw<FMT_S, MAX_T>(sd_qs, sd_qh, sd_sc, sd_ds, 0, 0, 0, 0, 0, row, inter_u4, inter_d, inter_s, rlist, M, acc, sub);
             if (sub == 0) {
                 for (int32_t m = 0; m < M; ++m) {
                     partial_out[(size_t)rlist[m] * H + row] = shexp_gate[m] * acc[m];
@@ -1168,7 +1175,7 @@ __global__ void moe_dedup_down_scatter_kernel(
         int32_t r0 = tbl->inter_rows[u][0];
         int32_t rlist[1] = { r0 };
         float   acc[1];
-        dot_row_k512_hw<FMT_R, 1>(d_qs, d_qh, d_sc, d_sqs, d_sqh, d_ssc, exp_id, row, inter_u4, inter_d, inter_s, rlist, 1, acc, sub);
+        dot_row_k512_hw<FMT_R, 1>(d_qs, d_qh, d_sc, d_ds, d_sqs, d_sqh, d_ssc, d_sds, exp_id, row, inter_u4, inter_d, inter_s, rlist, 1, acc, sub);
         if (sub == 0) {
             partial_out[(size_t)r0 * H + row] = tbl->weights[u][0] * acc[0];
         }
@@ -1177,7 +1184,7 @@ __global__ void moe_dedup_down_scatter_kernel(
         int32_t r0 = tbl->inter_rows[u][0], r1 = tbl->inter_rows[u][1];
         int32_t rlist[2] = { r0, r1 };
         float   acc[2];
-        dot_row_k512_hw<FMT_R, 2>(d_qs, d_qh, d_sc, d_sqs, d_sqh, d_ssc, exp_id, row, inter_u4, inter_d, inter_s, rlist, 2, acc, sub);
+        dot_row_k512_hw<FMT_R, 2>(d_qs, d_qh, d_sc, d_ds, d_sqs, d_sqh, d_ssc, d_sds, exp_id, row, inter_u4, inter_d, inter_s, rlist, 2, acc, sub);
         if (sub == 0) {
             partial_out[(size_t)r0 * H + row] = tbl->weights[u][0] * acc[0];
             partial_out[(size_t)r1 * H + row] = tbl->weights[u][1] * acc[1];
@@ -1188,7 +1195,7 @@ __global__ void moe_dedup_down_scatter_kernel(
     int32_t rlist[MAX_T];
     for (int32_t t = 0; t < n_toks; ++t) rlist[t] = tbl->inter_rows[u][t];
     float acc[MAX_T];
-    dot_row_k512_hw<FMT_R, MAX_T>(d_qs, d_qh, d_sc, d_sqs, d_sqh, d_ssc, exp_id, row, inter_u4, inter_d, inter_s, rlist, n_toks, acc, sub);
+    dot_row_k512_hw<FMT_R, MAX_T>(d_qs, d_qh, d_sc, d_ds, d_sqs, d_sqh, d_ssc, d_sds, exp_id, row, inter_u4, inter_d, inter_s, rlist, n_toks, acc, sub);
     if (sub == 0) {
         for (int32_t t = 0; t < n_toks; ++t) {
             partial_out[(size_t)rlist[t] * H + row] = tbl->weights[u][t] * acc[t];
@@ -1226,12 +1233,12 @@ __global__ void moe_reduce_slots_kernel(
 #define LAUNCH_DEDUP_GU_WPR2(FR, FS, MT) \
     hipLaunchKernelGGL((moe_dedup_gate_up_wpr2_kernel<FR, FS, MT>), \
         dim3((I + 3) >> 2, M * top_k + 1), dim3(256), 0, stream, \
-        (const uint8_t*)gate_exps.qs, (const uint8_t*)gate_exps.qh, (const uint8_t*)gate_exps.scales, \
-        gate_exps.stride_qs, gate_exps.stride_qh, gate_exps.stride_scales, \
-        (const uint8_t*)up_exps.qs, (const uint8_t*)up_exps.qh, (const uint8_t*)up_exps.scales, \
-        up_exps.stride_qs, up_exps.stride_qh, up_exps.stride_scales, \
-        (const uint8_t*)gate_shexp.qs, (const uint8_t*)gate_shexp.qh, (const uint8_t*)gate_shexp.scales, \
-        (const uint8_t*)up_shexp.qs, (const uint8_t*)up_shexp.qh, (const uint8_t*)up_shexp.scales, \
+        (const uint8_t*)gate_exps.qs, (const uint8_t*)gate_exps.qh, (const uint8_t*)gate_exps.scales, (const uint8_t*)gate_exps.d_super, \
+        gate_exps.stride_qs, gate_exps.stride_qh, gate_exps.stride_scales, gate_exps.stride_d_super, \
+        (const uint8_t*)up_exps.qs, (const uint8_t*)up_exps.qh, (const uint8_t*)up_exps.scales, (const uint8_t*)up_exps.d_super, \
+        up_exps.stride_qs, up_exps.stride_qh, up_exps.stride_scales, up_exps.stride_d_super, \
+        (const uint8_t*)gate_shexp.qs, (const uint8_t*)gate_shexp.qh, (const uint8_t*)gate_shexp.scales, (const uint8_t*)gate_shexp.d_super, \
+        (const uint8_t*)up_shexp.qs, (const uint8_t*)up_shexp.qh, (const uint8_t*)up_shexp.scales, (const uint8_t*)up_shexp.d_super, \
         reinterpret_cast<const uint4*>(X_q8.qs), reinterpret_cast<const __half*>(X_q8.d), \
         reinterpret_cast<const __half2*>(X_q8.sum16), topk_ids, tbl, inter_f32, \
         M, H, I, top_k)
@@ -1239,18 +1246,18 @@ __global__ void moe_reduce_slots_kernel(
 #define LAUNCH_DN_M1_PAR(FR, FS) \
     hipLaunchKernelGGL((moe_decode_down_m1_par_kernel<FR, FS>), \
         dim3((H + 15) / 16, top_k + 1), dim3(256), 0, stream, \
-        (const uint8_t*)down_exps.qs, (const uint8_t*)down_exps.qh, (const uint8_t*)down_exps.scales, \
-        down_exps.stride_qs, down_exps.stride_qh, down_exps.stride_scales, \
-        (const uint8_t*)down_shexp.qs, (const uint8_t*)down_shexp.qh, (const uint8_t*)down_shexp.scales, \
+        (const uint8_t*)down_exps.qs, (const uint8_t*)down_exps.qh, (const uint8_t*)down_exps.scales, (const uint8_t*)down_exps.d_super, \
+        down_exps.stride_qs, down_exps.stride_qh, down_exps.stride_scales, down_exps.stride_d_super, \
+        (const uint8_t*)down_shexp.qs, (const uint8_t*)down_shexp.qh, (const uint8_t*)down_shexp.scales, (const uint8_t*)down_shexp.d_super, \
         reinterpret_cast<const uint4*>(inter_q8.qs), reinterpret_cast<const __half*>(inter_q8.d), \
         reinterpret_cast<const __half2*>(inter_q8.sum16), topk_ids, topk_weights, shexp_gate, inter_f32, H, top_k)
 
 #define LAUNCH_DEDUP_DN(FR, FS, MT) \
     hipLaunchKernelGGL((moe_dedup_down_scatter_kernel<FR, FS, MT>), \
         dim3((H + 15) / 16, M * top_k + 1), dim3(256), 0, stream, \
-        (const uint8_t*)down_exps.qs, (const uint8_t*)down_exps.qh, (const uint8_t*)down_exps.scales, \
-        down_exps.stride_qs, down_exps.stride_qh, down_exps.stride_scales, \
-        (const uint8_t*)down_shexp.qs, (const uint8_t*)down_shexp.qh, (const uint8_t*)down_shexp.scales, \
+        (const uint8_t*)down_exps.qs, (const uint8_t*)down_exps.qh, (const uint8_t*)down_exps.scales, (const uint8_t*)down_exps.d_super, \
+        down_exps.stride_qs, down_exps.stride_qh, down_exps.stride_scales, down_exps.stride_d_super, \
+        (const uint8_t*)down_shexp.qs, (const uint8_t*)down_shexp.qh, (const uint8_t*)down_shexp.scales, (const uint8_t*)down_shexp.d_super, \
         reinterpret_cast<const uint4*>(inter_q8.qs), reinterpret_cast<const __half*>(inter_q8.d), \
         reinterpret_cast<const __half2*>(inter_q8.sum16), tbl, shexp_gate, inter_f32, M, H, top_k)
 
@@ -1380,10 +1387,11 @@ static MoePrefillGpuWs& get_moe_prefill_ws(int32_t P, int32_t max_tiles, int32_t
 
 template <WeightFormat FMT>
 __device__ __forceinline__ void moe_load_unpack_b_group32(
-    const uint8_t* w_qs_e, const uint8_t* w_qh_e, const uint8_t* w_sc_e,
+    const uint8_t* w_qs_e, const uint8_t* w_qh_e, const uint8_t* w_sc_e, const uint8_t* w_ds_e,
     int32_t gn, int32_t g, int32_t K, int32_t n_groups,
     uint4& u_lo, uint4& u_hi, float2& sc_out)
 {
+    const int32_t n_sb = K >> 8;
     if constexpr (FMT == WeightFormat::SQ8_G32) {
         const uint4* w_row = reinterpret_cast<const uint4*>(w_qs_e) + (size_t)gn * (K >> 4);
         u_lo = w_row[g * 2 + 0];
@@ -1395,7 +1403,7 @@ __device__ __forceinline__ void moe_load_unpack_b_group32(
                            w.y       & 0x0F0F0F0Fu, (w.y >> 4) & 0x0F0F0F0Fu);
         u_hi = make_uint4( w.z       & 0x0F0F0F0Fu, (w.z >> 4) & 0x0F0F0F0Fu,
                            w.w       & 0x0F0F0F0Fu, (w.w >> 4) & 0x0F0F0F0Fu);
-        sc_out = __half22float2(reinterpret_cast<const __half2*>(w_sc_e)[(size_t)gn * n_groups + g]);
+        sc_out = unpack_k4_scale(reinterpret_cast<const uint4*>(w_sc_e)[(size_t)gn * n_sb + (g >> 3)], g & 7);
     } else if constexpr (FMT == WeightFormat::SQ5A_G32) {
         uint4    w   = reinterpret_cast<const uint4*>(w_qs_e)[(size_t)gn * n_groups + g];
         uint32_t h32 = reinterpret_cast<const uint32_t*>(w_qh_e)[(size_t)gn * n_groups + g];
@@ -1409,7 +1417,7 @@ __device__ __forceinline__ void moe_load_unpack_b_group32(
             ((w.z >> 4) & 0x0F0F0F0Fu) | ((((h32 >> 20) & 0xFu) * 0x02040810u) & 0x10101010u),
             ( w.w       & 0x0F0F0F0Fu) | ((((h32 >> 24) & 0xFu) * 0x02040810u) & 0x10101010u),
             ((w.w >> 4) & 0x0F0F0F0Fu) | ((((h32 >> 28) & 0xFu) * 0x02040810u) & 0x10101010u));
-        sc_out = __half22float2(reinterpret_cast<const __half2*>(w_sc_e)[(size_t)gn * n_groups + g]);
+        sc_out = unpack_k4_scale(reinterpret_cast<const uint4*>(w_sc_e)[(size_t)gn * n_sb + (g >> 3)], g & 7);
     } else if constexpr (FMT == WeightFormat::SQ6_G16) {
         uint4 w  = reinterpret_cast<const uint4*>(w_qs_e)[(size_t)gn * n_groups + g];
         uint2 h2 = reinterpret_cast<const uint2*>(w_qh_e)[(size_t)gn * n_groups + g];
@@ -1423,7 +1431,8 @@ __device__ __forceinline__ void moe_load_unpack_b_group32(
             ((w.z >> 4) & 0x0F0F0F0Fu) | ((h2.y & 0x0C0C0C0Cu) << 2),
             ( w.w       & 0x0F0F0F0Fu) |  (h2.y & 0x30303030u),
             ((w.w >> 4) & 0x0F0F0F0Fu) | ((h2.y & 0xC0C0C0C0u) >> 2));
-        sc_out = __half22float2(reinterpret_cast<const __half2*>(w_sc_e)[(size_t)gn * n_groups + g]);
+        sc_out = unpack_k6_scale(reinterpret_cast<const uint16_t*>(w_sc_e)[(size_t)gn * n_groups + g],
+                                 reinterpret_cast<const __half*>(w_ds_e)[(size_t)gn * n_sb + (g >> 3)]);
     }
 }
 
@@ -1536,8 +1545,8 @@ __device__ __forceinline__ void moe_unpack_reg_group32(
 template <WeightFormat FMT, int TM_TILES>
 __launch_bounds__((TM_TILES == 1 ? 128 : 256), 2)
 __global__ void moe_grouped_gate_up_silu_q8_kernel(
-    const uint8_t* g_qs, const uint8_t* g_qh, const uint8_t* g_sc, size_t g_sqs, size_t g_sqh, size_t g_ssc,
-    const uint8_t* u_qs, const uint8_t* u_qh, const uint8_t* u_sc, size_t u_sqs, size_t u_sqh, size_t u_ssc,
+    const uint8_t* g_qs, const uint8_t* g_qh, const uint8_t* g_sc, const uint8_t* g_ds, size_t g_sqs, size_t g_sqh, size_t g_ssc, size_t g_sds,
+    const uint8_t* u_qs, const uint8_t* u_qh, const uint8_t* u_sc, const uint8_t* u_ds, size_t u_sqs, size_t u_sqh, size_t u_ssc, size_t u_sds,
     const uint4*   __restrict__ x_u4,
     const __half*  __restrict__ x_d,
     const __half2* __restrict__ x_s,
@@ -1598,11 +1607,14 @@ __global__ void moe_grouped_gate_up_silu_q8_kernel(
     const uint8_t* g_qs_e = g_qs + (size_t)exp_id * g_sqs;
     const uint8_t* g_qh_e = g_qh ? (g_qh + (size_t)exp_id * g_sqh) : nullptr;
     const uint8_t* g_sc_e = g_sc + (size_t)exp_id * g_ssc;
+    const uint8_t* g_ds_e = g_ds ? (g_ds + (size_t)exp_id * g_sds) : nullptr;
     const uint8_t* u_qs_e = u_qs + (size_t)exp_id * u_sqs;
     const uint8_t* u_qh_e = u_qh ? (u_qh + (size_t)exp_id * u_sqh) : nullptr;
     const uint8_t* u_sc_e = u_sc + (size_t)exp_id * u_ssc;
+    const uint8_t* u_ds_e = u_ds ? (u_ds + (size_t)exp_id * u_sds) : nullptr;
 
     const int32_t n_groups = H >> 5;
+    const int32_t n_sb     = H >> 8;
     const int32_t u4_str   = H >> 4;
     const int32_t r8       = tid >> 3; // 0..R8_PASS-1
     const int32_t c8       = tid & 7;  // 0..7 (8 threads/row = FULL 128B cacheline!)
@@ -1623,24 +1635,36 @@ __global__ void moe_grouped_gate_up_silu_q8_kernel(
 
         if constexpr (!B_SIGNED) {
             const int32_t gb   = g0 + c8;
+            const int32_t sb_b = g0 >> 3;
             const bool    g_ok = (gb < n_groups);
-            const uint4*   gql = reinterpret_cast<const uint4*>(g_qs_e);
-            const uint4*   uql = reinterpret_cast<const uint4*>(u_qs_e);
-            const __half2* gsc = reinterpret_cast<const __half2*>(g_sc_e);
-            const __half2* usc = reinterpret_cast<const __half2*>(u_sc_e);
+            const uint4*  gql  = reinterpret_cast<const uint4*>(g_qs_e);
+            const uint4*  uql  = reinterpret_cast<const uint4*>(u_qs_e);
             #pragma unroll
             for (int p = 0; p < B_PASSES; ++p) {
-                int32_t gn = block_n + p * R8_PASS + r8;
-                size_t idx = (size_t)gn * n_groups + gb;
+                int32_t gn  = block_n + p * R8_PASS + r8;
+                size_t  idx = (size_t)gn * n_groups + gb;
                 if (g_ok) {
-                    wg[p] = gql[idx]; sg[p] = gsc[idx];
-                    wu[p] = uql[idx]; su[p] = usc[idx];
-                    if constexpr (FMT == WeightFormat::SQ5A_G32) {
-                        hg5[p] = reinterpret_cast<const uint32_t*>(g_qh_e)[idx];
-                        hu5[p] = reinterpret_cast<const uint32_t*>(u_qh_e)[idx];
-                    } else if constexpr (FMT == WeightFormat::SQ6_G16) {
+                    wg[p] = gql[idx];
+                    wu[p] = uql[idx];
+                    if constexpr (FMT == WeightFormat::SQ6_G16) {
                         hg6[p] = reinterpret_cast<const uint2*>(g_qh_e)[idx];
                         hu6[p] = reinterpret_cast<const uint2*>(u_qh_e)[idx];
+                        float2 sgf = unpack_k6_scale(reinterpret_cast<const uint16_t*>(g_sc_e)[idx],
+                                                     reinterpret_cast<const __half*>(g_ds_e)[(size_t)gn * n_sb + sb_b]);
+                        float2 suf = unpack_k6_scale(reinterpret_cast<const uint16_t*>(u_sc_e)[idx],
+                                                     reinterpret_cast<const __half*>(u_ds_e)[(size_t)gn * n_sb + sb_b]);
+                        sg[p] = __floats2half2_rn(sgf.x, sgf.y);
+                        su[p] = __floats2half2_rn(suf.x, suf.y);
+                    } else {
+                        if constexpr (FMT == WeightFormat::SQ5A_G32) {
+                            hg5[p] = reinterpret_cast<const uint32_t*>(g_qh_e)[idx];
+                            hu5[p] = reinterpret_cast<const uint32_t*>(u_qh_e)[idx];
+                        }
+                        size_t sbi = (size_t)gn * n_sb + sb_b;
+                        float2 sgf = load_unpack_k4_scale_w8(&reinterpret_cast<const uint4*>(g_sc_e)[sbi], c8);
+                        float2 suf = load_unpack_k4_scale_w8(&reinterpret_cast<const uint4*>(u_sc_e)[sbi], c8);
+                        sg[p] = __floats2half2_rn(sgf.x, sgf.y);
+                        su[p] = __floats2half2_rn(suf.x, suf.y);
                     }
                 } else {
                     wg[p] = make_uint4(0,0,0,0); wu[p] = make_uint4(0,0,0,0);
@@ -1837,7 +1861,7 @@ __global__ void moe_grouped_gate_up_silu_q8_kernel(
 template <WeightFormat FMT, int TM_TILES>
 __launch_bounds__((TM_TILES == 1 ? 128 : 256), 2)
 __global__ void moe_grouped_down_scatter_kernel(
-    const uint8_t* d_qs, const uint8_t* d_qh, const uint8_t* d_sc, size_t d_sqs, size_t d_sqh, size_t d_ssc,
+    const uint8_t* d_qs, const uint8_t* d_qh, const uint8_t* d_sc, const uint8_t* d_ds, size_t d_sqs, size_t d_sqh, size_t d_ssc, size_t d_sds,
     const uint4*   __restrict__ h_u4,
     const __half*  __restrict__ h_d,
     const __half2* __restrict__ h_s,
@@ -1893,8 +1917,10 @@ __global__ void moe_grouped_down_scatter_kernel(
     const uint8_t* d_qs_e = d_qs + (size_t)exp_id * d_sqs;
     const uint8_t* d_qh_e = d_qh ? (d_qh + (size_t)exp_id * d_sqh) : nullptr;
     const uint8_t* d_sc_e = d_sc + (size_t)exp_id * d_ssc;
+    const uint8_t* d_ds_e = d_ds ? (d_ds + (size_t)exp_id * d_sds) : nullptr;
 
     const int32_t n_groups = I >> 5;
+    const int32_t n_sb     = I >> 8;
     const int32_t u4_str   = I >> 4;
     const int32_t r8       = tid >> 3;
     const int32_t c8       = tid & 7;
@@ -1912,19 +1938,26 @@ __global__ void moe_grouped_down_scatter_kernel(
 
         if constexpr (!B_SIGNED) {
             const int32_t gb   = g0 + c8;
+            const int32_t sb_b = g0 >> 3;
             const bool    g_ok = (gb < n_groups);
-            const uint4*   dql = reinterpret_cast<const uint4*>(d_qs_e);
-            const __half2* dsc = reinterpret_cast<const __half2*>(d_sc_e);
+            const uint4*  dql  = reinterpret_cast<const uint4*>(d_qs_e);
             #pragma unroll
             for (int p = 0; p < B_PASSES; ++p) {
-                int32_t gn = block_n + p * R8_PASS + r8;
-                size_t idx = (size_t)gn * n_groups + gb;
+                int32_t gn  = block_n + p * R8_PASS + r8;
+                size_t  idx = (size_t)gn * n_groups + gb;
                 if (g_ok) {
-                    wb[p] = dql[idx]; sb[p] = dsc[idx];
-                    if constexpr (FMT == WeightFormat::SQ5A_G32) {
-                        hb5[p] = reinterpret_cast<const uint32_t*>(d_qh_e)[idx];
-                    } else if constexpr (FMT == WeightFormat::SQ6_G16) {
+                    wb[p] = dql[idx];
+                    if constexpr (FMT == WeightFormat::SQ6_G16) {
                         hb6[p] = reinterpret_cast<const uint2*>(d_qh_e)[idx];
+                        float2 sbf = unpack_k6_scale(reinterpret_cast<const uint16_t*>(d_sc_e)[idx],
+                                                     reinterpret_cast<const __half*>(d_ds_e)[(size_t)gn * n_sb + sb_b]);
+                        sb[p] = __floats2half2_rn(sbf.x, sbf.y);
+                    } else {
+                        if constexpr (FMT == WeightFormat::SQ5A_G32) {
+                            hb5[p] = reinterpret_cast<const uint32_t*>(d_qh_e)[idx];
+                        }
+                        float2 sbf = load_unpack_k4_scale_w8(&reinterpret_cast<const uint4*>(d_sc_e)[(size_t)gn * n_sb + sb_b], c8);
+                        sb[p] = __floats2half2_rn(sbf.x, sbf.y);
                     }
                 } else {
                     wb[p] = make_uint4(0,0,0,0); sb[p] = __floats2half2_rn(0.0f, 0.0f);
@@ -2170,10 +2203,10 @@ void launch_moe_prefill_grouped(
         if (tile_bm == 64) {
             hipLaunchKernelGGL(
                 (moe_grouped_gate_up_silu_q8_kernel<F, 4>), dim3(I / 64, max_tiles), dim3(256), 0, stream,
-                (const uint8_t*)gate_exps.qs, (const uint8_t*)gate_exps.qh, (const uint8_t*)gate_exps.scales,
-                gate_exps.stride_qs, gate_exps.stride_qh, gate_exps.stride_scales,
-                (const uint8_t*)up_exps.qs, (const uint8_t*)up_exps.qh, (const uint8_t*)up_exps.scales,
-                up_exps.stride_qs, up_exps.stride_qh, up_exps.stride_scales,
+                (const uint8_t*)gate_exps.qs, (const uint8_t*)gate_exps.qh, (const uint8_t*)gate_exps.scales, (const uint8_t*)gate_exps.d_super,
+                gate_exps.stride_qs, gate_exps.stride_qh, gate_exps.stride_scales, gate_exps.stride_d_super,
+                (const uint8_t*)up_exps.qs, (const uint8_t*)up_exps.qh, (const uint8_t*)up_exps.scales, (const uint8_t*)up_exps.d_super,
+                up_exps.stride_qs, up_exps.stride_qh, up_exps.stride_scales, up_exps.stride_d_super,
                 reinterpret_cast<const uint4*>(X_q8.qs), reinterpret_cast<const __half*>(X_q8.d),
                 reinterpret_cast<const __half2*>(X_q8.sum16),
                 ws.tile_meta, ws.total_tiles, ws.sorted_tok,
@@ -2181,10 +2214,10 @@ void launch_moe_prefill_grouped(
         } else if (tile_bm == 32) {
             hipLaunchKernelGGL(
                 (moe_grouped_gate_up_silu_q8_kernel<F, 2>), dim3(I / 64, max_tiles), dim3(256), 0, stream,
-                (const uint8_t*)gate_exps.qs, (const uint8_t*)gate_exps.qh, (const uint8_t*)gate_exps.scales,
-                gate_exps.stride_qs, gate_exps.stride_qh, gate_exps.stride_scales,
-                (const uint8_t*)up_exps.qs, (const uint8_t*)up_exps.qh, (const uint8_t*)up_exps.scales,
-                up_exps.stride_qs, up_exps.stride_qh, up_exps.stride_scales,
+                (const uint8_t*)gate_exps.qs, (const uint8_t*)gate_exps.qh, (const uint8_t*)gate_exps.scales, (const uint8_t*)gate_exps.d_super,
+                gate_exps.stride_qs, gate_exps.stride_qh, gate_exps.stride_scales, gate_exps.stride_d_super,
+                (const uint8_t*)up_exps.qs, (const uint8_t*)up_exps.qh, (const uint8_t*)up_exps.scales, (const uint8_t*)up_exps.d_super,
+                up_exps.stride_qs, up_exps.stride_qh, up_exps.stride_scales, up_exps.stride_d_super,
                 reinterpret_cast<const uint4*>(X_q8.qs), reinterpret_cast<const __half*>(X_q8.d),
                 reinterpret_cast<const __half2*>(X_q8.sum16),
                 ws.tile_meta, ws.total_tiles, ws.sorted_tok,
@@ -2192,10 +2225,10 @@ void launch_moe_prefill_grouped(
         } else {
             hipLaunchKernelGGL(
                 (moe_grouped_gate_up_silu_q8_kernel<F, 1>), dim3(I / 64, max_tiles), dim3(128), 0, stream,
-                (const uint8_t*)gate_exps.qs, (const uint8_t*)gate_exps.qh, (const uint8_t*)gate_exps.scales,
-                gate_exps.stride_qs, gate_exps.stride_qh, gate_exps.stride_scales,
-                (const uint8_t*)up_exps.qs, (const uint8_t*)up_exps.qh, (const uint8_t*)up_exps.scales,
-                up_exps.stride_qs, up_exps.stride_qh, up_exps.stride_scales,
+                (const uint8_t*)gate_exps.qs, (const uint8_t*)gate_exps.qh, (const uint8_t*)gate_exps.scales, (const uint8_t*)gate_exps.d_super,
+                gate_exps.stride_qs, gate_exps.stride_qh, gate_exps.stride_scales, gate_exps.stride_d_super,
+                (const uint8_t*)up_exps.qs, (const uint8_t*)up_exps.qh, (const uint8_t*)up_exps.scales, (const uint8_t*)up_exps.d_super,
+                up_exps.stride_qs, up_exps.stride_qh, up_exps.stride_scales, up_exps.stride_d_super,
                 reinterpret_cast<const uint4*>(X_q8.qs), reinterpret_cast<const __half*>(X_q8.d),
                 reinterpret_cast<const __half2*>(X_q8.sum16),
                 ws.tile_meta, ws.total_tiles, ws.sorted_tok,
@@ -2215,22 +2248,22 @@ void launch_moe_prefill_grouped(
         if (tile_bm == 64) {
             hipLaunchKernelGGL(
                 (moe_grouped_down_scatter_kernel<F, 4>), dim3(H / 64, max_tiles), dim3(256), 0, stream,
-                (const uint8_t*)down_exps.qs, (const uint8_t*)down_exps.qh, (const uint8_t*)down_exps.scales,
-                down_exps.stride_qs, down_exps.stride_qh, down_exps.stride_scales,
+                (const uint8_t*)down_exps.qs, (const uint8_t*)down_exps.qh, (const uint8_t*)down_exps.scales, (const uint8_t*)down_exps.d_super,
+                down_exps.stride_qs, down_exps.stride_qh, down_exps.stride_scales, down_exps.stride_d_super,
                 reinterpret_cast<const uint4*>(ws.h_qs), ws.h_d, ws.h_sum16,
                 ws.tile_meta, ws.total_tiles, ws.sorted_pair, ws.sorted_w, ws.partial_out, H, I);
         } else if (tile_bm == 32) {
             hipLaunchKernelGGL(
                 (moe_grouped_down_scatter_kernel<F, 2>), dim3(H / 64, max_tiles), dim3(256), 0, stream,
-                (const uint8_t*)down_exps.qs, (const uint8_t*)down_exps.qh, (const uint8_t*)down_exps.scales,
-                down_exps.stride_qs, down_exps.stride_qh, down_exps.stride_scales,
+                (const uint8_t*)down_exps.qs, (const uint8_t*)down_exps.qh, (const uint8_t*)down_exps.scales, (const uint8_t*)down_exps.d_super,
+                down_exps.stride_qs, down_exps.stride_qh, down_exps.stride_scales, down_exps.stride_d_super,
                 reinterpret_cast<const uint4*>(ws.h_qs), ws.h_d, ws.h_sum16,
                 ws.tile_meta, ws.total_tiles, ws.sorted_pair, ws.sorted_w, ws.partial_out, H, I);
         } else {
             hipLaunchKernelGGL(
                 (moe_grouped_down_scatter_kernel<F, 1>), dim3(H / 64, max_tiles), dim3(128), 0, stream,
-                (const uint8_t*)down_exps.qs, (const uint8_t*)down_exps.qh, (const uint8_t*)down_exps.scales,
-                down_exps.stride_qs, down_exps.stride_qh, down_exps.stride_scales,
+                (const uint8_t*)down_exps.qs, (const uint8_t*)down_exps.qh, (const uint8_t*)down_exps.scales, (const uint8_t*)down_exps.d_super,
+                down_exps.stride_qs, down_exps.stride_qh, down_exps.stride_scales, down_exps.stride_d_super,
                 reinterpret_cast<const uint4*>(ws.h_qs), ws.h_d, ws.h_sum16,
                 ws.tile_meta, ws.total_tiles, ws.sorted_pair, ws.sorted_w, ws.partial_out, H, I);
         }

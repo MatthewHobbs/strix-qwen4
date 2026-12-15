@@ -21,9 +21,10 @@ void dequant_gguf_row(GgmlType type, const uint8_t* row_data, float* dst, int32_
 WeightMatrix repack_tensor_to_gpu(
     const GgufTensorInfo& src,
     WeightPool& pool,
-    bool force_sq4a = false,
-    bool force_f16  = false,
-    bool force_f32  = false);
+    bool force_sq4a     = false,
+    bool force_f16      = false,
+    bool force_f32      = false,
+    bool force_higgs_w4 = false);
 
 // Upload a small 1D F32 vector (norms, ssm_a, dt_bias, conv1d weights) directly to GPU
 float* upload_f32_vector(const GgufTensorInfo& src, WeightPool& pool);
