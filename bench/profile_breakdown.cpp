@@ -166,7 +166,7 @@ static void profile_batch(Qwen4Engine& eng, int M, int start_pos, const char* la
     printf("  LM Head + Argmax ( 1x) : %6.2f ms (%4.1f%%)\n", t_lmhead,     100*t_lmhead/tot);
 }
 
-int main() {
+int main(int argc, char** argv) {
     EngineOptions opts;
     const char* home = std::getenv("HOME");
     std::string default_model = (home ? std::string(home) : ".")
