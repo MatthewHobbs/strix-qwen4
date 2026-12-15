@@ -777,20 +777,25 @@ static std::vector<int32_t> build_qwen4_prompt_ids(
             push_plain("\n");
         } else if (role == "user") {
             ids.push_back(IM_START);
-            push_plain("user\n");
             const JsonValue* cv = m.get("content");
             if (cv && cv->is_arr()) {
-                // Multi-part user message: emit hint between parts (e.g. dynamic trailing reminder part!)
+                // Multi-part user message: keep exact cross-part boundary tokens when part doesn't start with \n
+                std::string prefix = "user\n";
                 for (size_t pi = 0; pi < cv->arr.size(); ++pi) {
-                    if (pi > 0 && ids.size() >= 128) {
-                        out_hints.push_back({(int32_t)ids.size(), false});
+                    std::string part = render_msg_content(&cv->arr[pi]);
+                    if (pi == 0) {
+                        push_plain(prefix + part);
+                    } else {
+                        if (ids.size() >= 128) out_hints.push_back({(int32_t)ids.size(), false});
+                        push_plain(part);
                     }
-                    push_plain(render_msg_content(&cv->arr[pi]));
                 }
+                if (cv->arr.empty()) push_plain(prefix);
             } else {
-                std::string txt = render_msg_content(cv);
+                std::string txt = "user\n" + render_msg_content(cv);
                 size_t rem_pos = txt.find("<system-reminder>");
-                if (rem_pos != std::string::npos && rem_pos > 0) {
+                // Only split at <system-reminder> when immediately preceded by \n (100% token-boundary exact!)
+                if (rem_pos != std::string::npos && rem_pos > 5 && txt[rem_pos - 1] == '\n') {
                     push_plain(std::string_view(txt.data(), rem_pos));
                     out_hints.push_back({(int32_t)ids.size(), false});
                     push_plain(std::string_view(txt.data() + rem_pos, txt.size() - rem_pos));
@@ -824,7 +829,11 @@ static std::vector<int32_t> build_qwen4_prompt_ids(
                     std::string name = (fn->get("name") && fn->get("name")->is_str()) ? fn->get("name")->sval : "";
 
                     ids.push_back(TC_S);
-                    push_plain("\n<function=" + name + ">\n");
+                    std::string tc_body;
+                    tc_body.reserve(256);
+                    tc_body += "\n<function=";
+                    tc_body += name;
+                    tc_body += ">\n";
 
                     const JsonValue* args_v = fn->get("arguments");
                     JsonValue args_obj;
@@ -837,13 +846,16 @@ static std::vector<int32_t> build_qwen4_prompt_ids(
                     }
                     if (has_obj) {
                         for (size_t ai = 0; ai < args_obj.obj_keys.size(); ++ai) {
-                            push_plain("<parameter=" + args_obj.obj_keys[ai] + ">\n");
-                            if (args_obj.obj_vals[ai].is_str()) push_plain(args_obj.obj_vals[ai].sval);
-                            else push_plain(args_obj.obj_vals[ai].dump());
-                            push_plain("\n</parameter>\n");
+                            tc_body += "<parameter=";
+                            tc_body += args_obj.obj_keys[ai];
+                            tc_body += ">\n";
+                            if (args_obj.obj_vals[ai].is_str()) tc_body += args_obj.obj_vals[ai].sval;
+                            else tc_body += args_obj.obj_vals[ai].dump();
+                            tc_body += "\n</parameter>\n";
                         }
                     }
-                    push_plain("</function>\n");
+                    tc_body += "</function>\n";
+                    push_plain(tc_body);
                     ids.push_back(TC_E);
                 }
             }
@@ -1246,12 +1258,12 @@ static void handle_chat_completions(
             state = ST_THINK;
             return client_alive;
         }
-        if (tok_id == TC_S) {
-            if (state == ST_THINK) {
-                if (!utf8_pending.empty()) { emit_reasoning(utf8_pending); utf8_pending.clear(); }
-            } else if (state == ST_CONTENT) {
+        if (tok_id == TC_S && state != ST_THINK) {
+            if (state == ST_CONTENT) {
                 if (!utf8_pending.empty()) { content_hold += utf8_pending; utf8_pending.clear(); }
                 flush_content_hold(true);
+            } else if (state == ST_TOOL_CALL && !tool_buf.empty()) {
+                emit_tool_call(tool_buf);
             }
             tool_buf.clear();
             state = ST_TOOL_CALL;

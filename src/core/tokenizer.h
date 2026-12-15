@@ -60,6 +60,7 @@ private:
 
     std::vector<std::string> id_to_token_;
     std::vector<std::string> id_to_decoded_; // Precomputed UTF-8 strings -> O(1) zero-copy decode!
+    std::vector<uint8_t>     is_normal_tok_; // 1 iff normal BPE vocab token (excludes control/unused tokens for ignore_merges)
     std::unordered_map<std::string, int32_t, TransparentSvHash, TransparentSvEqual> token_to_id_;
     std::unordered_map<std::string, int32_t, TransparentSvHash, TransparentSvEqual> merge_ranks_;
     std::vector<std::pair<std::string, int32_t>> special_tokens_; // sorted longest-first

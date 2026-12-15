@@ -1,4 +1,5 @@
 #include "core/tokenizer.h"
+#include "core/unicode_ranges.h"
 
 #include <algorithm>
 #include <climits>
@@ -70,10 +71,15 @@ bool BpeTokenizer::init(const GgufTokenizerData& data) {
     special_tokens_.clear();
 
     std::vector<uint8_t> is_special_flag(id_to_token_.size(), 0);
+    is_normal_tok_.assign(id_to_token_.size(), 0);
     for (int32_t i = 0; i < (int32_t)id_to_token_.size(); ++i) {
         const auto& tok = id_to_token_[i];
         token_to_id_[tok] = i;
-        bool is_special = (!data.token_types.empty() && i < (int32_t)data.token_types.size() && data.token_types[i] == 3);
+        int32_t ttype = (!data.token_types.empty() && i < (int32_t)data.token_types.size()) ? data.token_types[i] : 1;
+        bool is_special = (ttype == 3);
+        if (ttype == 1) {
+            is_normal_tok_[i] = 1;
+        }
         if (is_special && tok.size() >= 3) {
             is_special_flag[i] = 1;
             special_tokens_.push_back({tok, i});
@@ -125,15 +131,150 @@ bool BpeTokenizer::is_stop_token(int32_t id) const {
     return id == eos_id_ || id == im_end_id_ || id == endo_id_;
 }
 
-static bool is_ascii_alpha(uint8_t c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80; }
-static bool is_ascii_digit(uint8_t c) { return c >= '0' && c <= '9'; }
-static bool is_ascii_space(uint8_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+static inline uint32_t peek_utf8_cp(std::string_view s, size_t pos, size_t& len) noexcept {
+    const uint8_t c0 = (uint8_t)s[pos];
+    if (c0 < 0x80u) {
+        len = 1;
+        return c0;
+    }
+    const size_t n = s.size();
+    if ((c0 & 0xE0u) == 0xC0u && pos + 1 < n) {
+        const uint8_t c1 = (uint8_t)s[pos + 1];
+        if ((c1 & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(c0 & 0x1Fu) << 6) | (uint32_t)(c1 & 0x3Fu);
+            if (cp >= 0x80u) { len = 2; return cp; }
+        }
+    } else if ((c0 & 0xF0u) == 0xE0u && pos + 2 < n) {
+        const uint8_t c1 = (uint8_t)s[pos + 1];
+        const uint8_t c2 = (uint8_t)s[pos + 2];
+        if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(c0 & 0x0Fu) << 12) | ((uint32_t)(c1 & 0x3Fu) << 6) | (uint32_t)(c2 & 0x3Fu);
+            if (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) { len = 3; return cp; }
+        }
+    } else if ((c0 & 0xF8u) == 0xF0u && pos + 3 < n) {
+        const uint8_t c1 = (uint8_t)s[pos + 1];
+        const uint8_t c2 = (uint8_t)s[pos + 2];
+        const uint8_t c3 = (uint8_t)s[pos + 3];
+        if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(c0 & 0x07u) << 18) | ((uint32_t)(c1 & 0x3Fu) << 12)
+                        | ((uint32_t)(c2 & 0x3Fu) << 6) | (uint32_t)(c3 & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) { len = 4; return cp; }
+        }
+    }
+    len = 1;
+    return 0xFFFDu; // Invalid byte -> treated as non-letter/non-number/non-ws, preserves exact raw byte!
+}
+
+static inline bool is_ascii_letter_byte(char ch) noexcept {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
+
+static inline bool is_punct_cp(uint32_t cp) noexcept {
+    return !unicode::is_whitespace(cp) && !unicode::is_letter_or_mark(cp) && !unicode::is_number(cp);
+}
+
+// Exact zero-copy Qwen4 / Qwen3.5 pre-tokenizer matching:
+//   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+|\s*[\r\n]+|\s+(?!\S)|\s+
+static size_t next_qwen4_piece_end(std::string_view raw, size_t pos) noexcept {
+    const size_t n = raw.size();
+
+    // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    if (raw[pos] == '\'' && pos + 1 < n && is_ascii_letter_byte(raw[pos + 1])) {
+        char c1 = (char)(raw[pos + 1] | 0x20);
+        if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+            return pos + 2;
+        }
+        if (pos + 2 < n && is_ascii_letter_byte(raw[pos + 2])) {
+            char c2 = (char)(raw[pos + 2] | 0x20);
+            if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                return pos + 3;
+            }
+        }
+    }
+
+    size_t len0 = 0;
+    uint32_t cp0 = peek_utf8_cp(raw, pos, len0);
+
+    // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+    if (unicode::is_letter_or_mark(cp0)) {
+        size_t p = pos + len0;
+        while (p < n) {
+            size_t cl = 0;
+            uint32_t cp = peek_utf8_cp(raw, p, cl);
+            if (!unicode::is_letter_or_mark(cp)) break;
+            p += cl;
+        }
+        return p;
+    }
+    if (cp0 != '\r' && cp0 != '\n' && !unicode::is_number(cp0) && pos + len0 < n) {
+        size_t len1 = 0;
+        uint32_t cp1 = peek_utf8_cp(raw, pos + len0, len1);
+        if (unicode::is_letter_or_mark(cp1)) {
+            size_t p = pos + len0 + len1;
+            while (p < n) {
+                size_t cl = 0;
+                uint32_t cp = peek_utf8_cp(raw, p, cl);
+                if (!unicode::is_letter_or_mark(cp)) break;
+                p += cl;
+            }
+            return p;
+        }
+    }
+
+    // 3. \p{N} (single digit / numeric codepoint)
+    if (unicode::is_number(cp0)) {
+        return pos + len0;
+    }
+
+    // 4.  ?[^\s\p{L}\p{M}\p{N}]+
+    if (cp0 == ' ' && pos + 1 < n) {
+        size_t len1 = 0;
+        uint32_t cp1 = peek_utf8_cp(raw, pos + 1, len1);
+        if (is_punct_cp(cp1)) {
+            size_t p = pos + 1 + len1;
+            while (p < n) {
+                size_t cl = 0;
+                uint32_t cp = peek_utf8_cp(raw, p, cl);
+                if (!is_punct_cp(cp)) break;
+                p += cl;
+            }
+            return p;
+        }
+    } else if (is_punct_cp(cp0)) {
+        size_t p = pos + len0;
+        while (p < n) {
+            size_t cl = 0;
+            uint32_t cp = peek_utf8_cp(raw, p, cl);
+            if (!is_punct_cp(cp)) break;
+            p += cl;
+        }
+        return p;
+    }
+
+    // 5-7. \s*[\r\n]+ | \s+(?!\S) | \s+
+    size_t p = pos;
+    size_t last_nl_end = 0;
+    size_t prev_cp_start = pos;
+    while (p < n) {
+        size_t cl = 0;
+        uint32_t cp = peek_utf8_cp(raw, p, cl);
+        if (!unicode::is_whitespace(cp)) break;
+        prev_cp_start = p;
+        p += cl;
+        if (cp == '\r' || cp == '\n') last_nl_end = p;
+    }
+    if (last_nl_end > 0) return last_nl_end;
+    if (p < n && prev_cp_start > pos) return prev_cp_start;
+    return (p > pos) ? p : (pos + len0);
+}
 
 void BpeTokenizer::bpe_encode_segment(std::string_view raw, std::vector<int32_t>& out) const {
     if (raw.empty()) return;
     out.reserve(out.size() + raw.size() / 3 + 8);
 
     std::lock_guard<std::mutex> cache_lk(piece_cache_mtx_);
+    std::string mapped;
+    mapped.reserve(128);
     std::string key;
     key.reserve(64);
     std::vector<std::string> syms;
@@ -141,41 +282,34 @@ void BpeTokenizer::bpe_encode_segment(std::string_view raw, std::vector<int32_t>
     std::vector<int32_t> piece_ids;
     piece_ids.reserve(32);
 
-    // Stream GPT-2 / Qwen pre-tokenizer pieces directly via zero-copy string_view!
+    // Stream exact Qwen4 pre-tokenizer pieces via zero-copy string_view!
     size_t pos = 0, n = raw.size();
     while (pos < n) {
-        size_t start = pos;
-        uint8_t c = (uint8_t)raw[pos];
-        if (c == '\n' || c == '\r') {
-            while (pos < n && (raw[pos] == '\n' || raw[pos] == '\r')) pos++;
-        } else if (c == ' ' || c == '\t') {
-            if (pos + 1 < n && is_ascii_alpha((uint8_t)raw[pos + 1])) {
-                pos++;
-                while (pos < n && is_ascii_alpha((uint8_t)raw[pos])) pos++;
-            } else {
-                while (pos < n && (raw[pos] == ' ' || raw[pos] == '\t')) pos++;
-            }
-        } else if (is_ascii_alpha(c)) {
-            while (pos < n && is_ascii_alpha((uint8_t)raw[pos])) pos++;
-        } else if (is_ascii_digit(c)) {
-            pos++; // Qwen splits individual digits!
-        } else {
-            pos++;
-            while (pos < n && !is_ascii_alpha((uint8_t)raw[pos]) && !is_ascii_digit((uint8_t)raw[pos]) && !is_ascii_space((uint8_t)raw[pos])) {
-                if (pos - start >= 3) break;
-                pos++;
-            }
-        }
-
-        std::string_view piece = raw.substr(start, pos - start);
+        size_t end = next_qwen4_piece_end(raw, pos);
+        std::string_view piece = raw.substr(pos, end - pos);
+        pos = end;
 
         // Zero-copy O(1) piece cache lookup (transparent string_view hash!)
-        if (piece.size() <= 64) {
+        if (piece.size() <= 96) {
             auto cit = piece_cache_.find(piece);
             if (cit != piece_cache_.end()) {
                 out.insert(out.end(), cit->second.begin(), cit->second.end());
                 continue;
             }
+        }
+
+        // Qwen4 uses ignore_merges=true: check exact whole-piece match in normal vocab first!
+        mapped.clear();
+        for (char ch : piece) mapped += byte_to_unicode_[(uint8_t)ch];
+        if (auto direct_it = token_to_id_.find(mapped);
+            direct_it != token_to_id_.end() && is_normal_tok_[direct_it->second]) {
+            int32_t tid = direct_it->second;
+            out.push_back(tid);
+            if (piece.size() <= 96 && piece_cache_.size() < 131072) {
+                piece_ids.assign(1, tid);
+                piece_cache_.emplace(std::string(piece), piece_ids);
+            }
+            continue;
         }
 
         // Map each raw byte to GPT-2 unicode symbol (reusing single scratch vector!)
@@ -210,7 +344,7 @@ void BpeTokenizer::bpe_encode_segment(std::string_view raw, std::vector<int32_t>
         }
         out.insert(out.end(), piece_ids.begin(), piece_ids.end());
 
-        if (piece.size() <= 64 && piece_cache_.size() < 131072) {
+        if (piece.size() <= 96 && piece_cache_.size() < 131072) {
             piece_cache_.emplace(std::string(piece), piece_ids);
         }
     }

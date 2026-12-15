@@ -981,6 +981,92 @@ static bool test_topk_logits(GpuArena& arena, hipStream_t stream) {
     return pass;
 }
 
+// ============================================================================
+// Test 7: HIGGS SQ4H_G32 + FWHT_32 HyperConnection Fused Kernels (M=1, M=4 HW vs M=64 WMMA)
+// ============================================================================
+static bool test_higgs_hc_kernels(WeightPool& wp, GpuArena& arena, hipStream_t stream) {
+    printf("\n=== Test 7: HIGGS SQ4H_G32 + FWHT_32 HyperConnection Kernels (M=1,4 HW vs M=64 WMMA) ===\n");
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> udist(-1.0f, 1.0f);
+
+    const int32_t M = 64, H = 2048, hc = 4, K_lo = 256, N_up = hc * H;
+    // Build synthetic Q8_0 hc_up weight [8192, 256] and repack to SQ4H_G32
+    const size_t row_bytes = (size_t)(K_lo / 32) * 34;
+    std::vector<uint8_t> raw((size_t)N_up * row_bytes);
+    std::uniform_int_distribution<int> qdist(-127, 127);
+    for (int r = 0; r < N_up; ++r) {
+        for (int b = 0; b < K_lo / 32; ++b) {
+            uint8_t* bp = raw.data() + (size_t)r * row_bytes + b * 34;
+            uint16_t sc16 = fp32_to_fp16(0.01f + 0.02f * std::fabs(udist(rng)));
+            std::memcpy(bp, &sc16, 2);
+            for (int i = 0; i < 32; ++i) ((int8_t*)(bp + 2))[i] = (int8_t)qdist(rng);
+        }
+    }
+    GgufTensorInfo ti;
+    ti.name = "hc_up_sq4h"; ti.n_dims = 2; ti.dims[0] = K_lo; ti.dims[1] = N_up;
+    ti.type = GgmlType::Q8_0; ti.data = raw.data(); ti.nbytes = raw.size();
+
+    WeightMatrix W_sq8 = repack_tensor_to_gpu(ti, wp, false, false, false, false);
+    WeightMatrix W_h4  = repack_tensor_to_gpu(ti, wp, false, false, false, true);
+
+    std::vector<float> h_lo((size_t)M * (K_lo + hc)), h_xn((size_t)M * N_up);
+    for (auto& v : h_lo) v = udist(rng);
+    for (auto& v : h_xn) v = udist(rng);
+
+    arena.reset();
+    float* d_lo       = (float*)arena.alloc(h_lo.size() * 4);
+    float* d_inj      = (float*)arena.alloc((size_t)M * hc * 4);
+    float* d_xn       = (float*)arena.alloc(h_xn.size() * 4);
+    float* d_mix_ref  = (float*)arena.alloc((size_t)M * H * 4);
+    float* d_mix_hw1  = (float*)arena.alloc((size_t)M * H * 4);
+    float* d_mix_hw4  = (float*)arena.alloc((size_t)M * H * 4);
+    float* d_mix_wmma = (float*)arena.alloc((size_t)M * H * 4);
+    ActQ8  q_lo_plain = make_act_q8(arena, M, K_lo);
+    ActQ8  q_lo_fwht  = make_act_q8(arena, M, K_lo);
+    ActQ8  q_out_ref  = make_act_q8(arena, M, H);
+    ActQ8  q_out_hw1  = make_act_q8(arena, M, H);
+    ActQ8  q_out_wmma = make_act_q8(arena, M, H);
+
+    HIP_CHECK(hipMemcpy(d_lo, h_lo.data(), h_lo.size() * 4, hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(d_xn, h_xn.data(), h_xn.size() * 4, hipMemcpyHostToDevice));
+
+    // Reference SQ8 path (no FWHT) vs SQ4H_G32 + FWHT path across M=1 (HW), M=4 (HW), M=64 (WMMA)
+    launch_hc_split_silu_q8(d_lo, d_inj, q_lo_plain, M, K_lo, hc, true, stream, /*fwht=*/false);
+    launch_hc_split_silu_q8(d_lo, d_inj, q_lo_fwht,  M, K_lo, hc, true, stream, /*fwht=*/true);
+
+    bool ok_ref  = launch_hc_up_collapse_q8(W_sq8, q_lo_plain, d_xn, d_mix_ref,  q_out_ref,  M, H, hc, stream, true);
+    bool ok_hw1  = launch_hc_up_collapse_q8(W_h4,  q_lo_fwht,  d_xn, d_mix_hw1,  q_out_hw1,  1, H, hc, stream, true);
+    bool ok_hw4  = launch_hc_up_collapse_q8(W_h4,  q_lo_fwht,  d_xn, d_mix_hw4,  q_out_hw1,  4, H, hc, stream, true);
+    bool ok_wmma = launch_hc_up_collapse_q8(W_h4,  q_lo_fwht,  d_xn, d_mix_wmma, q_out_wmma, M, H, hc, stream, true);
+    HIP_CHECK(hipStreamSynchronize(stream));
+
+    std::vector<float> ref(M * H), hw1(H), hw4(4 * H), wm(M * H);
+    std::vector<int8_t> oq_hw1(H), oq_wm(H);
+    HIP_CHECK(hipMemcpy(ref.data(),    d_mix_ref,  ref.size() * 4, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(hw1.data(),    d_mix_hw1,  hw1.size() * 4, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(hw4.data(),    d_mix_hw4,  hw4.size() * 4, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(wm.data(),     d_mix_wmma, wm.size()  * 4, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(oq_hw1.data(), q_out_hw1.qs,  H, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(oq_wm.data(),  q_out_wmma.qs, H, hipMemcpyDeviceToHost));
+
+    auto rel_l2 = [](const float* a, const float* b, int n) {
+        double num = 0.0, den = 0.0;
+        for (int i = 0; i < n; ++i) { double d = a[i] - b[i]; num += d * d; den += (double)b[i] * b[i]; }
+        return std::sqrt(num / (den + 1e-12));
+    };
+    double err_vs_sq8 = rel_l2(wm.data(), ref.data(), M * H);
+    double err_m1_wm  = rel_l2(hw1.data(), wm.data(), H);
+    double err_m4_wm  = rel_l2(hw4.data(), wm.data(), 4 * H);
+    int max_q_diff = 0;
+    for (int i = 0; i < H; ++i) max_q_diff = std::max(max_q_diff, std::abs((int)oq_hw1[i] - (int)oq_wm[i]));
+
+    bool pass = ok_ref && ok_hw1 && ok_hw4 && ok_wmma
+             && (err_vs_sq8 < 0.05) && (err_m1_wm < 1e-4) && (err_m4_wm < 1e-4) && (max_q_diff <= 1);
+    printf("  [%s] HC_UP SQ4H_G32+FWHT | vs_SQ8=%.5f | M1vWMMA=%.2e | M4vWMMA=%.2e | FWHT_Q8_maxdiff=%d\n",
+           pass ? "PASS" : "FAIL", err_vs_sq8, err_m1_wm, err_m4_wm, max_q_diff);
+    return pass;
+}
+
 int main() {
     hipStream_t stream;
     HIP_CHECK(hipStreamCreate(&stream));
@@ -995,9 +1081,10 @@ int main() {
     bool ok4 = test_dflash2_kernels(arena, stream);
     bool ok5 = test_qsa_split_kv(arena, stream);
     bool ok6 = test_topk_logits(arena, stream);
+    bool ok7 = test_higgs_hc_kernels(wp, arena, stream);
 
     HIP_CHECK(hipStreamDestroy(stream));
-    bool all = ok1 && ok2 && ok3 && ok4 && ok5 && ok6;
+    bool all = ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7;
     printf("\nOverall Kernel Verification: %s\n", all ? "ALL PASSED" : "FAILED");
     return all ? 0 : 1;
 }
