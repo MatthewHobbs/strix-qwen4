@@ -17,17 +17,6 @@ static double now_ms() {
     return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
 }
 
-static ActQ8 carve_act_q8(GpuArena& arena, int32_t max_rows, int32_t K) {
-    ActQ8 a;
-    a.M = max_rows;
-    a.K = K;
-    int32_t ng = K >> 5;
-    a.qs    = static_cast<int8_t*>  (arena.alloc((size_t)max_rows * K));
-    a.d     = static_cast<uint16_t*>(arena.alloc((size_t)max_rows * ng * 2));
-    a.sum16 = static_cast<uint32_t*>(arena.alloc((size_t)max_rows * ng * 4));
-    return a;
-}
-
 void Qwen4Engine::destroy_graphs() {
     for (auto& kv : graph_cache_) {
         if (kv.second) (void)hipGraphExecDestroy(kv.second);
@@ -38,6 +27,10 @@ void Qwen4Engine::destroy_graphs() {
 
 Qwen4Engine::~Qwen4Engine() {
     destroy_graphs();
+    gdn_set_wy_workspace(nullptr);
+    qsa_set_split_workspace(nullptr);
+    moe_set_workspaces(nullptr);
+    dflash2_set_attn_workspace(nullptr);
     if (stream_) {
         (void)hipStreamDestroy(stream_);
         stream_ = nullptr;
@@ -169,6 +162,9 @@ bool Qwen4Engine::load(const EngineOptions& opts) {
         }
     }
 
+    // Free temporary pinned repacking staging buffer immediately after weight upload
+    release_repack_staging();
+
     allocate_caches_and_scratch();
     init_draft_vocab();
     reset_state();
@@ -223,6 +219,7 @@ void Qwen4Engine::init_draft_vocab() {
     draft_vocab_base_n_   = (int32_t)draft_vocab_ids_.size();
     draft_vocab_active_n_ = draft_vocab_base_n_;
     draft_vocab_ids_.resize(draft_vocab_base_n_ + draft_vocab_ctx_max_, 0);
+    draft_vocab_ctx_slot_.assign(V, -1);
 
     size_t max_bytes = (size_t)(draft_vocab_base_n_ + draft_vocab_ctx_max_) * sizeof(int32_t);
     d_draft_vocab_ids_ = static_cast<int32_t*>(weight_pool_.alloc(max_bytes));
@@ -239,18 +236,19 @@ void Qwen4Engine::note_draft_vocab_tokens(const int32_t* ids, int32_t count) {
         int32_t tok = ids[i];
         if (tok < 0 || tok >= cfg_.vocab_size) continue;
         if (draft_vocab_in_base_[tok]) continue;
-        if (draft_vocab_ctx_map_.find(tok) != draft_vocab_ctx_map_.end()) continue;
+        if (draft_vocab_ctx_slot_[tok] >= 0) continue;
 
         int32_t slot = draft_vocab_ctx_cur_;
         draft_vocab_ctx_cur_ = (draft_vocab_ctx_cur_ + 1) % draft_vocab_ctx_max_;
         int32_t abs_idx = draft_vocab_base_n_ + slot;
         if (abs_idx < draft_vocab_active_n_) {
-            draft_vocab_ctx_map_.erase(draft_vocab_ids_[abs_idx]);
+            int32_t evicted = draft_vocab_ids_[abs_idx];
+            if (evicted >= 0 && evicted < cfg_.vocab_size) draft_vocab_ctx_slot_[evicted] = -1;
         } else {
             draft_vocab_active_n_ = abs_idx + 1;
         }
         draft_vocab_ids_[abs_idx] = tok;
-        draft_vocab_ctx_map_[tok] = slot;
+        draft_vocab_ctx_slot_[tok] = (int16_t)slot;
         if (first_dirty < 0 || slot < first_dirty) first_dirty = slot;
         if (slot > last_dirty) last_dirty = slot;
     }
@@ -354,7 +352,7 @@ bool Qwen4Engine::load_dflash2(const std::string& dir_path) {
     int32_t max_d1 = dc.block_size - 1;
     std::vector<int32_t> mask_ids(max_d1, dc.mask_token_id);
     std::vector<float>   h_mask((size_t)max_d1 * cfg_.hidden_size);
-    gather_token_embeddings(mask_ids, h_mask.data());
+    gather_token_embeddings(mask_ids.data(), max_d1, h_mask.data());
     df_cache_.mask_emb_dev = static_cast<float*>(upload_raw_to_gpu(h_mask.data(), h_mask.size() * sizeof(float), weight_pool_));
 
     dflash_.available = true;
@@ -438,96 +436,253 @@ void Qwen4Engine::allocate_caches_and_scratch() {
     ple_conv_tent_ = (float*)cache_arena_.alloc((size_t)hc_dim * 9 * sizeof(float));
     ple_replay_in_ = (float*)cache_arena_.alloc((size_t)max_v * hc_dim * sizeof(float));
 
-    // 2. MALL-Hot GPU Activation Scratch Arena
-    size_t df_scratch_bytes = dflash_.available ? ((size_t)max_b * 5 * H * 6 + (64ULL << 20)) : 0;
-    size_t scratch_cap = (size_t)max_b * (147456ULL * 4) + (size_t)max_v * cfg_.vocab_size * 4
-                       + (size_t)max_b * max_blk * 4 + df_scratch_bytes + (128ULL << 20);
-    scratch_arena_.init(scratch_cap, "activation_scratch");
-
-    buf_res_hc_      = (float*)  scratch_arena_.alloc((size_t)max_b * hc_dim * 4);
-    buf_xn_          = (float*)  scratch_arena_.alloc((size_t)max_b * hc_dim * 4);
-    buf_lo_inject_   = (float*)  scratch_arena_.alloc((size_t)max_b * (cfg_.hc_lowrank + cfg_.hc_count) * 4);
-    buf_inject_      = (float*)  scratch_arena_.alloc((size_t)max_b * cfg_.hc_count * 4);
-    buf_gate_hc_     = (float*)  scratch_arena_.alloc((size_t)max_b * hc_dim * 4);
-    buf_mixed_       = (float*)  scratch_arena_.alloc((size_t)max_b * H * 4);
-    buf_sub_out_     = (float*)  scratch_arena_.alloc((size_t)max_b * H * 4);
-    buf_qkvz_        = (float*)  scratch_arena_.alloc((size_t)max_b * 12288 * 4);
-    buf_ba_          = (float*)  scratch_arena_.alloc((size_t)max_b * 64 * 4);
-    buf_gdn_q_       = (float*)  scratch_arena_.alloc((size_t)max_b * cfg_.gdn_k_dim() * 4);
-    buf_gdn_k_       = (float*)  scratch_arena_.alloc((size_t)max_b * cfg_.gdn_k_dim() * 4);
-    buf_gdn_v_       = (float*)  scratch_arena_.alloc((size_t)max_b * cfg_.gdn_v_dim() * 4);
-    buf_gdn_z_       = (float*)  scratch_arena_.alloc((size_t)max_b * cfg_.gdn_v_dim() * 4);
-    buf_gdn_beta_    = (float*)  scratch_arena_.alloc((size_t)max_b * cfg_.gdn_num_v_heads * 4);
-    buf_gdn_decay_   = (float*)  scratch_arena_.alloc((size_t)max_b * cfg_.gdn_num_v_heads * 4);
-    buf_attn_out_    = (float*)  scratch_arena_.alloc((size_t)max_b * 4096 * 4);
-    buf_qsa_q_       = (float*)  scratch_arena_.alloc((size_t)max_b * 4096 * 4);
-    buf_qsa_gate_    = (float*)  scratch_arena_.alloc((size_t)max_b * 4096 * 4);
-    buf_qsa_k_       = (float*)  scratch_arena_.alloc((size_t)max_b * 512 * 4);
-    buf_qsa_v_       = (float*)  scratch_arena_.alloc((size_t)max_b * 512 * 4);
-    buf_idx_q_raw_   = (float*)  scratch_arena_.alloc((size_t)max_b * 512 * 4);
-    buf_idx_q_       = (float*)  scratch_arena_.alloc((size_t)max_b * 512 * 4);
-    buf_idx_k_       = (float*)  scratch_arena_.alloc((size_t)max_b * 128 * 4);
-    buf_idx_scores_  = (float*)  scratch_arena_.alloc((size_t)max_b * max_blk * 4);
-    buf_idx_sel_     = (int32_t*)scratch_arena_.alloc((size_t)max_b * 512 * 4);
-    buf_idx_nsel_    = (int32_t*)scratch_arena_.alloc((size_t)max_b * 4);
-    buf_moe_ids_     = (int32_t*)scratch_arena_.alloc((size_t)max_b * cfg_.num_experts_tok * 4);
-    buf_moe_weights_ = (float*)  scratch_arena_.alloc((size_t)max_b * cfg_.num_experts_tok * 4);
-    buf_shexp_gate_  = (float*)  scratch_arena_.alloc((size_t)max_b * 4);
-    // MoE scratch: max(decode [M*9*I], prefill [2*M*I + 2*M*H + 2*M*I])
-    size_t moe_s_floats = std::max((size_t)max_b * 9 * I, (size_t)max_b * (4 * I + 2 * H));
-    buf_moe_scratch_ = (float*)  scratch_arena_.alloc(moe_s_floats * 4);
-    buf_moe_pidx_    = (int32_t*)scratch_arena_.alloc((size_t)max_b * cfg_.num_experts_tok * 4);
-    buf_moe_pw_      = (float*)  scratch_arena_.alloc((size_t)max_b * cfg_.num_experts_tok * 4);
-    buf_ple_key_     = (float*)  scratch_arena_.alloc((size_t)max_b * hc_dim * 4);
-    buf_ple_val_     = (float*)  scratch_arena_.alloc((size_t)max_b * H * 4);
-    buf_ple_conv_in_ = (float*)  scratch_arena_.alloc((size_t)max_b * hc_dim * 4);
-    buf_logits_      = (float*)  scratch_arena_.alloc((size_t)max_v * cfg_.vocab_size * 4);
-    buf_argmax_v_    = (float*)  scratch_arena_.alloc((size_t)max_v * 256 * 4); // [M*128 vals | M*128 l_sum]
-    buf_argmax_i_    = (int32_t*)scratch_arena_.alloc((size_t)max_v * 128 * 4);
-    buf_topk_v_      = (float*)  scratch_arena_.alloc((size_t)max_v * TOPK_STAGE1_BLOCKS * TOPK_MAX_K * 4);
-    buf_topk_i_      = (int32_t*)scratch_arena_.alloc((size_t)max_v * TOPK_STAGE1_BLOCKS * TOPK_MAX_K * 4);
-    buf_h_backbone_  = (float*)  scratch_arena_.alloc((size_t)max_b * hc_dim * 4);
-    buf_h_last_committed_ = (float*)scratch_arena_.alloc((size_t)hc_dim * 4);
-    buf_h_mtp_a_     = (float*)  scratch_arena_.alloc((size_t)max_v * hc_dim * 4);
-    buf_h_mtp_b_     = (float*)  scratch_arena_.alloc((size_t)max_v * hc_dim * 4);
-    buf_eh_cat_      = (float*)  scratch_arena_.alloc((size_t)max_b * cfg_.hc_count * (2 * H) * 4);
-    d_pos_           = (int32_t*)scratch_arena_.alloc(sizeof(int32_t));
-    buf_mtp_h_in_    = (float*)  scratch_arena_.alloc((size_t)hc_dim * sizeof(float));
-    buf_mtp_h_out_   = (float*)  scratch_arena_.alloc((size_t)hc_dim * sizeof(float));
-
-    q8_8192_ = carve_act_q8(scratch_arena_, max_b, hc_dim);
-    q8_4096_ = carve_act_q8(scratch_arena_, max_b * cfg_.hc_count, 4096);
-    q8_2048_ = carve_act_q8(scratch_arena_, max_b, H);
-    q8_512_  = carve_act_q8(scratch_arena_, max_b * (cfg_.num_experts_tok + 1), I);
-    q8_256_  = carve_act_q8(scratch_arena_, max_b, cfg_.hc_lowrank);
-
-    if (dflash_.available) {
-        const auto& dc = dflash_.cfg;
-        const int32_t n_taps = (int32_t)dc.target_layer_ids.size();
-        const int32_t tap_dim = n_taps * H;
-        const int32_t B_max = dc.block_size;
-        const int32_t n_chunks = (cfg_.vocab_size + 1023) / 1024;
-        buf_df_taps_       = (float*)  scratch_arena_.alloc((size_t)max_b * tap_dim * 4);
-        buf_df_ctx_        = (float*)  scratch_arena_.alloc((size_t)max_b * H * 4);
-        buf_df_x_          = (float*)  scratch_arena_.alloc((size_t)B_max * H * 4);
-        buf_df_xn_         = (float*)  scratch_arena_.alloc((size_t)B_max * H * 4);
-        buf_df_conv_delta_ = (float*)  scratch_arena_.alloc((size_t)B_max * (4 * (H / dc.conv_group_size)) * 4);
-        buf_df_conv_in_    = (float*)  scratch_arena_.alloc((size_t)B_max * H * 4);
-        buf_df_q_          = (float*)  scratch_arena_.alloc((size_t)B_max * (dc.num_q_heads * dc.head_dim) * 4);
-        buf_df_q_prep_     = (float*)  scratch_arena_.alloc((size_t)B_max * (dc.num_q_heads * dc.head_dim) * 4);
-        buf_df_k_          = (float*)  scratch_arena_.alloc((size_t)max_b * (dc.num_kv_heads * dc.head_dim) * 4);
-        buf_df_v_          = (float*)  scratch_arena_.alloc((size_t)max_b * (dc.num_kv_heads * dc.head_dim) * 4);
-        buf_df_gate_       = (float*)  scratch_arena_.alloc((size_t)B_max * dc.intermediate_size * 4);
-        buf_df_up_         = (float*)  scratch_arena_.alloc((size_t)B_max * dc.intermediate_size * 4);
-        buf_df_mlp_in_     = (float*)  scratch_arena_.alloc((size_t)B_max * dc.intermediate_size * 4);
-        buf_df_sel_h_      = (float*)  scratch_arena_.alloc((size_t)B_max * dc.selector_rank * 4);
-        buf_df_topk_cv_    = (float*)  scratch_arena_.alloc((size_t)B_max * n_chunks * dc.selector_top_k * 4);
-        buf_df_topk_ci_    = (int32_t*)scratch_arena_.alloc((size_t)B_max * n_chunks * dc.selector_top_k * 4);
-        buf_df_cand_v_     = (float*)  scratch_arena_.alloc((size_t)B_max * dc.selector_top_k * 4);
-        buf_df_cand_i_     = (int32_t*)scratch_arena_.alloc((size_t)B_max * dc.selector_top_k * 4);
-        q8_10240_          = carve_act_q8(scratch_arena_, max_b, tap_dim);
-        q8_6144_           = carve_act_q8(scratch_arena_, B_max, dc.intermediate_size);
+    // Prebuild 2 parity-indexed GDN descriptor tables in GPU memory for 1-launch batched commit
+    // + 2 cached host pointer lists for zero-alloc prefix cache save/restore!
+    n_gdn_layers_ = n_gdn_layers;
+    gdn_ptrs_by_parity_[0].clear();
+    gdn_ptrs_by_parity_[1].clear();
+    gdn_ptrs_by_parity_[0].reserve(n_gdn_layers);
+    gdn_ptrs_by_parity_[1].reserve(n_gdn_layers);
+    std::vector<GdnReplayLayerDesc> h_desc0, h_desc1;
+    h_desc0.reserve(n_gdn_layers);
+    h_desc1.reserve(n_gdn_layers);
+    for (int il = 0; il < cfg_.num_layers; ++il) {
+        const auto& c = caches_[il];
+        if (!c.is_recurrent) continue;
+        gdn_ptrs_by_parity_[0].push_back({c.gdn_state_comm, c.conv_state_comm});
+        gdn_ptrs_by_parity_[1].push_back({c.gdn_state_tent, c.conv_state_tent});
+        GdnReplayLayerDesc d0{};
+        d0.replay_k     = c.replay_k;
+        d0.replay_v     = c.replay_v;
+        d0.replay_beta  = c.replay_beta;
+        d0.replay_decay = c.replay_decay;
+        d0.replay_qkvz  = c.replay_qkvz;
+        d0.gdn_state    = c.gdn_state_comm;
+        d0.conv_state   = c.conv_state_comm;
+        h_desc0.push_back(d0);
+        GdnReplayLayerDesc d1 = d0;
+        d1.gdn_state  = c.gdn_state_tent;
+        d1.conv_state = c.conv_state_tent;
+        h_desc1.push_back(d1);
     }
+    if (n_gdn_layers > 0) {
+        size_t desc_bytes = (size_t)n_gdn_layers * sizeof(GdnReplayLayerDesc);
+        d_gdn_replay_desc_[0] = static_cast<GdnReplayLayerDesc*>(weight_pool_.alloc(desc_bytes, 256));
+        d_gdn_replay_desc_[1] = static_cast<GdnReplayLayerDesc*>(weight_pool_.alloc(desc_bytes, 256));
+        gpu_memcpy_h2d(d_gdn_replay_desc_[0], h_desc0.data(), desc_bytes);
+        gpu_memcpy_h2d(d_gdn_replay_desc_[1], h_desc1.data(), desc_bytes);
+    }
+
+    // 2. Lifetime-Aliased MALL-Hot GPU Activation Scratch Arena (2-pass exact sizing!)
+    //    Carves persistent buffers once, then overlays the 6 mutually exclusive sublayer
+    //    branches (HC fallback, PLE, GDN+WY, QSA+SplitKV, MoE+PrefillWS, MTP eh_cat)
+    //    and absorbs ALL previously lazy static hipMalloc workspaces (0 cold-start stalls!).
+    const int32_t top_k = cfg_.num_experts_tok;
+    const int32_t q8_512_rows = std::max(max_b, max_v * (top_k + 1));
+    const int32_t idx_score_rows = std::min(max_b, QSA_IDX_SCORE_STRIP);
+    const int32_t moe_cap_pairs = std::max(4096, max_b * top_k);
+    const int32_t moe_cap_tiles = std::max(1024, (moe_cap_pairs + 15) / 16 + cfg_.num_experts);
+    const size_t  moe_s_floats  = std::max((size_t)max_v * (top_k + 1) * I, (size_t)max_b * 2 * I);
+
+    PreallocGdnWyWs      gdn_ws{};
+    PreallocQsaSplitWs   qsa_ws{};
+    PreallocMoeWs        moe_ws{};
+    PreallocDFlash2AttnWs df2_ws{};
+
+    auto layout_scratch = [&](bool commit) -> size_t {
+        size_t cursor = 0;
+        size_t peak   = 0;
+        uint8_t* base = commit ? static_cast<uint8_t*>(scratch_arena_.base()) : nullptr;
+
+        auto alloc_b = [&](size_t bytes, size_t align = 256) -> void* {
+            size_t off = (cursor + align - 1) & ~(align - 1);
+            cursor = off + bytes;
+            if (cursor > peak) peak = cursor;
+            return commit ? static_cast<void*>(base + off) : nullptr;
+        };
+        auto alloc_q8 = [&](int32_t max_rows, int32_t K) -> ActQ8 {
+            ActQ8 a;
+            a.M = max_rows;
+            a.K = K;
+            int32_t ng = K >> 5;
+            a.qs    = static_cast<int8_t*>  (alloc_b((size_t)max_rows * K));
+            a.d     = static_cast<uint16_t*>(alloc_b((size_t)max_rows * ng * 2));
+            a.sum16 = static_cast<uint32_t*>(alloc_b((size_t)max_rows * ng * 4));
+            return a;
+        };
+
+        // --- A. Persistent scratch (live across sublayers / forward steps) ---
+        buf_res_hc_           = (float*)  alloc_b((size_t)max_b * hc_dim * 4);
+        buf_inject_           = (float*)  alloc_b((size_t)max_b * cfg_.hc_count * 4);
+        buf_mixed_            = (float*)  alloc_b((size_t)max_b * H * 4);
+        buf_sub_out_          = (float*)  alloc_b((size_t)max_b * H * 4);
+        buf_h_backbone_       = (float*)  alloc_b((size_t)max_b * hc_dim * 4);
+        buf_h_last_committed_ = (float*)  alloc_b((size_t)hc_dim * 4);
+        buf_h_mtp_a_          = (float*)  alloc_b((size_t)max_v * hc_dim * 4);
+        buf_h_mtp_b_          = (float*)  alloc_b((size_t)max_v * hc_dim * 4);
+        d_pos_                = (int32_t*)alloc_b(sizeof(int32_t));
+        buf_mtp_h_in_         = (float*)  alloc_b((size_t)hc_dim * 4);
+        buf_mtp_h_out_        = (float*)  alloc_b((size_t)hc_dim * 4);
+        buf_logits_           = (float*)  alloc_b((size_t)max_v * cfg_.vocab_size * 4);
+        buf_argmax_v_         = (float*)  alloc_b((size_t)max_v * 256 * 4);
+        buf_argmax_i_         = (int32_t*)alloc_b((size_t)max_v * 128 * 4);
+        buf_topk_v_           = (float*)  alloc_b((size_t)max_v * TOPK_STAGE1_BLOCKS * TOPK_MAX_K * 4);
+        buf_topk_i_           = (int32_t*)alloc_b((size_t)max_v * TOPK_STAGE1_BLOCKS * TOPK_MAX_K * 4);
+        buf_moe_ids_          = (int32_t*)alloc_b((size_t)max_b * top_k * 4);
+        buf_moe_weights_      = (float*)  alloc_b((size_t)max_b * top_k * 4);
+        buf_shexp_gate_       = (float*)  alloc_b((size_t)max_b * 4);
+
+        // Preallocated MoE router + dedup table (persistent across router -> decode/prefill)
+        moe_ws.dedup_table       = alloc_b(4224, 256);
+        moe_ws.cap_router_floats = (size_t)max_b * cfg_.num_experts;
+        moe_ws.router_logits     = (float*)alloc_b(moe_ws.cap_router_floats * sizeof(float));
+
+        q8_8192_ = alloc_q8(max_b, hc_dim);
+        q8_4096_ = alloc_q8(max_b * cfg_.hc_count, 4096);
+        q8_2048_ = alloc_q8(max_b, H);
+        q8_512_  = alloc_q8(q8_512_rows, I);
+        q8_256_  = alloc_q8(max_b, cfg_.hc_lowrank);
+
+        if (dflash_.available) {
+            const auto& dc = dflash_.cfg;
+            const int32_t n_taps = (int32_t)dc.target_layer_ids.size();
+            const int32_t tap_dim = n_taps * H;
+            const int32_t B_max = dc.block_size;
+            const int32_t n_chunks = (cfg_.vocab_size + 1023) / 1024;
+            buf_df_taps_       = (float*)  alloc_b((size_t)max_b * tap_dim * 4);
+            buf_df_ctx_        = (float*)  alloc_b((size_t)max_b * H * 4);
+            buf_df_x_          = (float*)  alloc_b((size_t)B_max * H * 4);
+            buf_df_xn_         = (float*)  alloc_b((size_t)B_max * H * 4);
+            buf_df_conv_delta_ = (float*)  alloc_b((size_t)B_max * (4 * (H / dc.conv_group_size)) * 4);
+            buf_df_conv_in_    = (float*)  alloc_b((size_t)B_max * H * 4);
+            buf_df_q_          = (float*)  alloc_b((size_t)B_max * (dc.num_q_heads * dc.head_dim) * 4);
+            buf_df_q_prep_     = (float*)  alloc_b((size_t)B_max * (dc.num_q_heads * dc.head_dim) * 4);
+            buf_df_k_          = (float*)  alloc_b((size_t)max_b * (dc.num_kv_heads * dc.head_dim) * 4);
+            buf_df_v_          = (float*)  alloc_b((size_t)max_b * (dc.num_kv_heads * dc.head_dim) * 4);
+            buf_df_gate_       = (float*)  alloc_b((size_t)B_max * dc.intermediate_size * 4);
+            buf_df_up_         = (float*)  alloc_b((size_t)B_max * dc.intermediate_size * 4);
+            buf_df_mlp_in_     = (float*)  alloc_b((size_t)B_max * dc.intermediate_size * 4);
+            buf_df_sel_h_      = (float*)  alloc_b((size_t)B_max * dc.selector_rank * 4);
+            buf_df_topk_cv_    = (float*)  alloc_b((size_t)B_max * n_chunks * dc.selector_top_k * 4);
+            buf_df_topk_ci_    = (int32_t*)alloc_b((size_t)B_max * n_chunks * dc.selector_top_k * 4);
+            buf_df_cand_v_     = (float*)  alloc_b((size_t)B_max * dc.selector_top_k * 4);
+            buf_df_cand_i_     = (int32_t*)alloc_b((size_t)B_max * dc.selector_top_k * 4);
+            q8_10240_          = alloc_q8(max_b, tap_dim);
+            q8_6144_           = alloc_q8(B_max, dc.intermediate_size);
+            df2_ws.part_o      = (float*)alloc_b((size_t)PreallocDFlash2AttnWs::MAX_SPLITS * 8 * 16 * 128 * sizeof(float));
+            df2_ws.part_m      = (float*)alloc_b((size_t)PreallocDFlash2AttnWs::MAX_SPLITS * 8 * 16 * sizeof(float));
+            df2_ws.part_l      = (float*)alloc_b((size_t)PreallocDFlash2AttnWs::MAX_SPLITS * 8 * 16 * sizeof(float));
+        }
+
+        // --- B. Mutually Exclusive Sublayer Overlay Branches ---
+        const size_t overlay_base = (cursor + 255) & ~size_t(255);
+
+        // Branch 1: HC mix + up-projection fallback (dead during PLE, GDN, QSA, MoE, MTP eh_proj!)
+        cursor = overlay_base;
+        buf_xn_        = (float*)alloc_b((size_t)max_b * hc_dim * 4);
+        buf_lo_inject_ = (float*)alloc_b((size_t)max_b * (cfg_.hc_lowrank + cfg_.hc_count) * 4);
+        buf_gate_hc_   = (float*)alloc_b((size_t)max_b * hc_dim * 4);
+
+        // Branch 2: PLE / Engram (Layer 1 pre-attention)
+        cursor = overlay_base;
+        buf_ple_key_     = (float*)alloc_b((size_t)max_b * hc_dim * 4);
+        buf_ple_val_     = (float*)alloc_b((size_t)max_b * H * 4);
+        buf_ple_conv_in_ = (float*)alloc_b((size_t)max_b * hc_dim * 4);
+
+        // Branch 3: GDN Token Mixer (q/k/v/z/beta/decay shared; {qkvz, ba} aliased with {attn_out, WY ws})
+        cursor = overlay_base;
+        buf_gdn_q_     = (float*)alloc_b((size_t)max_b * cfg_.gdn_k_dim() * 4);
+        buf_gdn_k_     = (float*)alloc_b((size_t)max_b * cfg_.gdn_k_dim() * 4);
+        buf_gdn_v_     = (float*)alloc_b((size_t)max_b * cfg_.gdn_v_dim() * 4);
+        buf_gdn_z_     = (float*)alloc_b((size_t)max_b * cfg_.gdn_v_dim() * 4);
+        buf_gdn_beta_  = (float*)alloc_b((size_t)max_b * cfg_.gdn_num_v_heads * 4);
+        buf_gdn_decay_ = (float*)alloc_b((size_t)max_b * cfg_.gdn_num_v_heads * 4);
+        const size_t gdn_sub_base = (cursor + 255) & ~size_t(255);
+        // 3a: pre_conv_norm inputs
+        cursor = gdn_sub_base;
+        buf_qkvz_ = (float*)alloc_b((size_t)max_b * 12288 * 4);
+        buf_ba_   = (float*)alloc_b((size_t)max_b * 64 * 4);
+        // 3b: recurrence + WY prefill workspace + ssm_out input
+        cursor = gdn_sub_base;
+        buf_attn_out_ = (float*)alloc_b((size_t)max_b * 4096 * 4);
+        {
+            constexpr size_t mat_bytes = (size_t)PreallocGdnWyWs::MAX_CHUNKS * 32 * 32 * 128 * sizeof(uint16_t);
+            constexpr size_t m_bytes   = (size_t)PreallocGdnWyWs::MAX_CHUNKS * 32 * 32 * 32 * sizeof(uint16_t);
+            constexpr size_t d_bytes   = (size_t)PreallocGdnWyWs::MAX_CHUNKS * 32 * sizeof(float);
+            gdn_ws.W       = alloc_b(mat_bytes);
+            gdn_ws.U0      = alloc_b(mat_bytes);
+            gdn_ws.Qs      = alloc_b(mat_bytes);
+            gdn_ws.Kt      = alloc_b(mat_bytes);
+            gdn_ws.Mcausal = alloc_b(m_bytes);
+            gdn_ws.cdecay  = (float*)alloc_b(d_bytes);
+        }
+
+        // Branch 4: QSA Full Attention + Incremental Indexer
+        cursor = overlay_base;
+        buf_qsa_q_    = (float*)alloc_b((size_t)max_b * 4096 * 4);
+        buf_qsa_gate_ = (float*)alloc_b((size_t)max_b * 4096 * 4);
+        buf_idx_q_    = (float*)alloc_b((size_t)max_b * 512 * 4);
+        const size_t qsa_sub_base = (cursor + 255) & ~size_t(255);
+        // 4a: prep_and_pool inputs
+        cursor = qsa_sub_base;
+        buf_qsa_qgate_ = (float*)alloc_b((size_t)max_b * 8192 * 4);
+        buf_qsa_k_     = (float*)alloc_b((size_t)max_b * 512 * 4);
+        buf_qsa_v_     = (float*)alloc_b((size_t)max_b * 512 * 4);
+        buf_idx_q_raw_ = (float*)alloc_b((size_t)max_b * 512 * 4);
+        buf_idx_k_     = (float*)alloc_b((size_t)max_b * 128 * 4);
+        // 4b: indexer select -> flash attn -> attn_output
+        cursor = qsa_sub_base;
+        buf_idx_sel_  = (int32_t*)alloc_b((size_t)max_b * 512 * 4);
+        buf_idx_nsel_ = (int32_t*)alloc_b((size_t)max_b * 4);
+        const size_t qsa_sub4b_base = (cursor + 255) & ~size_t(255);
+        // 4b1: strip-mined block_scores (dead after launch_qsa_indexer_select)
+        cursor = qsa_sub4b_base;
+        buf_idx_scores_ = (float*)alloc_b((size_t)idx_score_rows * max_blk * 4);
+        // 4b2: flash_attn split-KV workspace + attn_output input
+        cursor = qsa_sub4b_base;
+        buf_qsa_attn_out_ = (float*)alloc_b((size_t)max_b * 4096 * 4);
+        qsa_ws.part_o     = (float*)alloc_b((size_t)PreallocQsaSplitWs::MAX_TOTAL_SPLITS * 16 * 256 * sizeof(float));
+        qsa_ws.part_m     = (float*)alloc_b((size_t)PreallocQsaSplitWs::MAX_TOTAL_SPLITS * 16 * sizeof(float));
+        qsa_ws.part_l     = (float*)alloc_b((size_t)PreallocQsaSplitWs::MAX_TOTAL_SPLITS * 16 * sizeof(float));
+
+        // Branch 5: MoE Decode / Grouped Prefill Workspace
+        cursor = overlay_base;
+        buf_moe_scratch_   = (float*)alloc_b(moe_s_floats * sizeof(float));
+        moe_ws.cap_pairs   = moe_cap_pairs;
+        moe_ws.cap_tiles   = moe_cap_tiles;
+        moe_ws.cap_H       = std::max(2048, H);
+        moe_ws.tile_meta   = (int32_t*)alloc_b((size_t)moe_cap_tiles * 3 * sizeof(int32_t));
+        moe_ws.total_tiles = (int32_t*)alloc_b(sizeof(int32_t));
+        moe_ws.sorted_tok  = (int32_t*)alloc_b((size_t)moe_cap_pairs * sizeof(int32_t));
+        moe_ws.sorted_pair = (int32_t*)alloc_b((size_t)moe_cap_pairs * sizeof(int32_t));
+        moe_ws.sorted_w    = (float*)  alloc_b((size_t)moe_cap_pairs * sizeof(float));
+        moe_ws.h_qs        = (int8_t*) alloc_b((size_t)moe_cap_pairs * I);
+        moe_ws.h_d         = alloc_b((size_t)moe_cap_pairs * (I >> 5) * sizeof(__half));
+        moe_ws.h_sum16     = alloc_b((size_t)moe_cap_pairs * (I >> 5) * sizeof(__half2));
+        moe_ws.partial_out = (float*)  alloc_b((size_t)moe_cap_pairs * moe_ws.cap_H * sizeof(float));
+
+        // Branch 6: MTP eh_proj input prep (F32 fallback only)
+        cursor = overlay_base;
+        buf_eh_cat_ = (float*)alloc_b((size_t)max_b * cfg_.hc_count * (2 * H) * 4);
+
+        return peak;
+    };
+
+    const size_t exact_scratch_bytes = layout_scratch(false);
+    scratch_arena_.init(exact_scratch_bytes + 4096, "activation_scratch");
+    const size_t used_scratch = layout_scratch(true);
+    scratch_arena_.set_offset(used_scratch);
+
+    // Register preallocated GPU workspaces (eliminates ALL 22 lazy static hipMalloc calls!)
+    gdn_set_wy_workspace(&gdn_ws);
+    qsa_set_split_workspace(&qsa_ws);
+    moe_set_workspaces(&moe_ws);
+    if (dflash_.available) {
+        dflash2_set_attn_workspace(&df2_ws);
+    }
+
+    // Pre-reserve host scratch for large-batch prefill PLE n-gram window
+    ple_win_scratch_.reserve((size_t)(cfg_.ple_ngram_size - 1) + max_b);
 
     // 3. Tiny Zero-Copy Pinned Staging Buffers (CPU <-> GPU with zero PCIe transfer!)
     zc_tok_emb_.alloc((size_t)max_b * H * sizeof(float));
@@ -538,8 +693,6 @@ void Qwen4Engine::allocate_caches_and_scratch() {
     zc_topk_ids_.alloc((size_t)max_v * TOPK_MAX_K * sizeof(int32_t));
     zc_seen_tokens_.alloc((size_t)cfg_.vocab_size * sizeof(uint8_t));
     zc_batch_toks_.alloc(16 * sizeof(int32_t));
-    zc_moe_ids_.alloc((size_t)max_b * cfg_.num_experts_tok * sizeof(int32_t));
-    zc_moe_weights_.alloc((size_t)max_b * cfg_.num_experts_tok * sizeof(float));
     zc_pos_.alloc(16);
 
     // 4. Initialize SOTA Hybrid SSM (GDN+PLE) + QSA Radix Prefix Cache (lazy pinned allocation up to budget!)
@@ -560,17 +713,6 @@ void Qwen4Engine::allocate_caches_and_scratch() {
             qsa_ptrs, live_gdn_ptrs(), ple_conv_comm_, buf_h_last_committed_,
             cfg_.num_kv_heads * cfg_.head_dim, cfg_.idx_head_dim, cfg_.idx_compress, hc_dim);
     }
-}
-
-std::vector<GdnLayerPtrs> Qwen4Engine::live_gdn_ptrs() const {
-    std::vector<GdnLayerPtrs> out;
-    out.reserve(cfg_.num_layers);
-    for (int il = 0; il < cfg_.num_layers; ++il) {
-        if (caches_[il].is_recurrent) {
-            out.push_back({caches_[il].gdn_state_comm, caches_[il].conv_state_comm});
-        }
-    }
-    return out;
 }
 
 void Qwen4Engine::save_current_checkpoint(bool is_system_boundary) {
@@ -600,7 +742,12 @@ void Qwen4Engine::reset_state() {
     seq_pos_ = 0;
     mtp_pos_ = 0;
     df_cache_.min_valid_pos = 0;
-    draft_vocab_ctx_map_.clear();
+    if (!draft_vocab_ctx_slot_.empty()) {
+        for (int32_t i = draft_vocab_base_n_; i < draft_vocab_active_n_; ++i) {
+            int32_t tok = draft_vocab_ids_[i];
+            if (tok >= 0 && tok < cfg_.vocab_size) draft_vocab_ctx_slot_[tok] = -1;
+        }
+    }
     draft_vocab_ctx_cur_  = 0;
     draft_vocab_active_n_ = draft_vocab_base_n_;
 }
@@ -608,10 +755,9 @@ void Qwen4Engine::reset_state() {
 // ============================================================================
 // Zero-Copy Host Token Embedding Lookup (IQ4_NL -> pinned buffer)
 // ============================================================================
-void Qwen4Engine::gather_token_embeddings(const std::vector<int32_t>& tokens, float* dst_host) {
+void Qwen4Engine::gather_token_embeddings(const int32_t* tokens, int32_t M, float* dst_host) {
     const int32_t H = cfg_.hidden_size;
     const size_t  row_bytes = ggml_type_row_bytes(tok_embd_src_->type, (uint64_t)H);
-    const int32_t M = (int32_t)tokens.size();
     #pragma omp parallel for schedule(static) if(M >= 8)
     for (int32_t m = 0; m < M; ++m) {
         int32_t tid = std::max(0, std::min(tokens[m], cfg_.vocab_size - 1));
@@ -623,9 +769,8 @@ void Qwen4Engine::gather_token_embeddings(const std::vector<int32_t>& tokens, fl
 // Zero-Copy Host 20B Engram (PLE) N-Gram Hash + IQ4_NL Gather
 // Exact bit-for-bit match to Qwen4ExpTextNGramEmbedding (with EOS segment reset!)
 // ============================================================================
-void Qwen4Engine::gather_ple_engram(const std::vector<int32_t>& tokens, int32_t history_len, float* dst_host) {
-    if (!ple_embd_src_) return;
-    const int32_t M = (int32_t)tokens.size();
+void Qwen4Engine::gather_ple_engram(const int32_t* tokens, int32_t M, int32_t history_len, float* dst_host) {
+    if (!ple_embd_src_ || M <= 0) return;
     const int32_t ctx_len = cfg_.ple_ngram_size - 1; // 2
     const int32_t eos_id  = cfg_.ple_eos_token_id;
     const int32_t h_per_n = cfg_.ple_heads_ngram;    // 8
@@ -637,13 +782,19 @@ void Qwen4Engine::gather_ple_engram(const std::vector<int32_t>& tokens, int32_t 
     const uint64_t m1 = cfg_.ple_multipliers[1];
     const uint64_t m2 = cfg_.ple_multipliers[2];
 
-    // Build contiguous context window [prev_ctx (len 2) | tokens (len M)]
-    std::vector<int32_t> window(ctx_len + M, eos_id);
+    // Zero-alloc stack window on decode/verify (ctx_len + M <= 16), pre-reserved member vector on prefill!
+    int32_t stack_win[16];
+    int32_t* window = stack_win;
+    const int32_t win_len = ctx_len + M;
+    if (win_len > 16) {
+        if ((int32_t)ple_win_scratch_.size() < win_len) ple_win_scratch_.resize(win_len);
+        window = ple_win_scratch_.data();
+    }
     for (int32_t i = 0; i < ctx_len; ++i) {
         int32_t idx = history_len - ctx_len + i;
-        if (idx >= 0 && idx < (int32_t)ple_tok_history_.size()) window[i] = ple_tok_history_[idx];
+        window[i] = (idx >= 0 && idx < (int32_t)ple_tok_history_.size()) ? ple_tok_history_[idx] : eos_id;
     }
-    for (int32_t i = 0; i < M; ++i) window[ctx_len + i] = tokens[i];
+    std::memcpy(window + ctx_len, tokens, (size_t)M * sizeof(int32_t));
 
     #pragma omp parallel for schedule(static) if(M >= 8)
     for (int32_t m = 0; m < M; ++m) {
@@ -713,9 +864,14 @@ void Qwen4Engine::run_decoder_layer(
     const int32_t H = cfg_.hidden_size;
 
     // 0. Optional PLE / Engram Injection (Layer 1 only! Modifies res_hc in-place!)
+    //    Stage once into GPU-private buf_mixed_ so ple_key/ple_value (2560 WGs) hit MALL with zero Zen 5 L3 snooping!
     if (lw.has_ple) {
         HIP_CHECK(hipMemcpyAsync(buf_mixed_, zc_ple_emb_.host_ptr, (size_t)M * H * sizeof(float), hipMemcpyHostToDevice, stream_));
-        launch_quantize_act_q8(buf_mixed_, q8_2048_, M, H, stream_);
+        const bool ple_needs_q8 = (lw.ple_key.fmt   != WeightFormat::F16 && lw.ple_key.fmt   != WeightFormat::F32)
+                               || (lw.ple_value.fmt != WeightFormat::F16 && lw.ple_value.fmt != WeightFormat::F32);
+        if (ple_needs_q8) {
+            launch_quantize_act_q8(buf_mixed_, q8_2048_, M, H, stream_);
+        }
         launch_linear(lw.ple_key,   q8_2048_, buf_mixed_, buf_ple_key_, M, stream_);
         launch_linear(lw.ple_value, q8_2048_, buf_mixed_, buf_ple_val_, M, stream_);
 
@@ -778,14 +934,14 @@ void Qwen4Engine::run_decoder_layer(
         launch_linear(lw.ssm_out, q8_4096_, buf_attn_out_, buf_sub_out_, M, stream_);
     } else {
         // QSA Full Attention + Incremental Indexer
-        launch_linear(lw.attn_q,     q8_2048_, buf_mixed_, buf_qkvz_,      M, stream_); // reuse buf_qkvz_ for [M, 8192]
+        launch_linear(lw.attn_q,     q8_2048_, buf_mixed_, buf_qsa_qgate_, M, stream_);
         launch_linear(lw.attn_k,     q8_2048_, buf_mixed_, buf_qsa_k_,     M, stream_);
         launch_linear(lw.attn_v,     q8_2048_, buf_mixed_, buf_qsa_v_,     M, stream_);
         launch_linear(lw.idx_q_proj, q8_2048_, buf_mixed_, buf_idx_q_raw_, M, stream_);
         launch_linear(lw.idx_k_proj, q8_2048_, buf_mixed_, buf_idx_k_,     M, stream_);
 
         launch_qsa_prep_and_pool(
-            buf_qkvz_, buf_qsa_k_, buf_qsa_v_, buf_idx_q_raw_, buf_idx_k_,
+            buf_qsa_qgate_, buf_qsa_k_, buf_qsa_v_, buf_idx_q_raw_, buf_idx_k_,
             lw.attn_q_norm, lw.attn_k_norm, lw.idx_q_norm, lw.idx_k_norm,
             buf_qsa_q_, buf_qsa_gate_, lc.k_cache, lc.v_cache,
             buf_idx_q_, lc.idx_k_raw, lc.idx_k_pool,
@@ -805,12 +961,12 @@ void Qwen4Engine::run_decoder_layer(
 
         launch_qsa_flash_attn_gated(
             buf_qsa_q_, buf_qsa_gate_, lc.k_cache, lc.v_cache,
-            buf_idx_sel_, buf_idx_nsel_, buf_attn_out_,
+            buf_idx_sel_, buf_idx_nsel_, buf_qsa_attn_out_,
             start_pos, M, cfg_.num_q_heads, cfg_.num_kv_heads, cfg_.head_dim,
             cfg_.idx_compress, block_topk, use_sparse, stream_, start_pos_dev);
 
-        launch_quantize_act_q8(buf_attn_out_, q8_4096_, M, 4096, stream_, /*fwht=*/(lw.attn_output.fmt == WeightFormat::SQ4H_G32));
-        launch_linear(lw.attn_output, q8_4096_, buf_attn_out_, buf_sub_out_, M, stream_);
+        launch_quantize_act_q8(buf_qsa_attn_out_, q8_4096_, M, 4096, stream_, /*fwht=*/(lw.attn_output.fmt == WeightFormat::SQ4H_G32));
+        launch_linear(lw.attn_output, q8_4096_, buf_qsa_attn_out_, buf_sub_out_, M, stream_);
     }
 
     // 3-4. Fused Attention HC Combine + FFN Grouped RMSNorm -> FFN HC Mix!
@@ -861,7 +1017,8 @@ void Qwen4Engine::run_decoder_layer(
 // Full 40-Layer Backbone Forward Pass
 // ============================================================================
 int32_t Qwen4Engine::forward_backbone(
-    const std::vector<int32_t>& tokens,
+    const int32_t* tokens,
+    int32_t M,
     int32_t start_pos,
     bool commit_immediately,
     bool save_replay_bufs,
@@ -875,19 +1032,18 @@ int32_t Qwen4Engine::forward_backbone(
     int32_t* topk_ids_host,
     int32_t n_batch_prefix)
 {
-    const int32_t M = (int32_t)tokens.size();
     const int32_t H = cfg_.hidden_size;
     const bool want_topk = (topk_k > 0);
     const bool use_pen   = want_topk && sp && (sp->presence_penalty != 0.0f || sp->repetition_penalty != 1.0f);
 
     // 1. Host zero-copy token + 20B Engram embedding gather (before GPU launch -> 100% L2/MALL coherent!)
-    gather_token_embeddings(tokens, static_cast<float*>(zc_tok_emb_.host_ptr));
+    gather_token_embeddings(tokens, M, static_cast<float*>(zc_tok_emb_.host_ptr));
     if (ple_embd_src_) {
-        gather_ple_engram(tokens, (int32_t)ple_tok_history_.size(), static_cast<float*>(zc_ple_emb_.host_ptr));
+        gather_ple_engram(tokens, M, (int32_t)ple_tok_history_.size(), static_cast<float*>(zc_ple_emb_.host_ptr));
     }
     if (use_pen && n_batch_prefix > 0) {
         int32_t nb = std::min(n_batch_prefix, std::min(M, 16));
-        std::memcpy(zc_batch_toks_.host_ptr, tokens.data(), (size_t)nb * sizeof(int32_t));
+        std::memcpy(zc_batch_toks_.host_ptr, tokens, (size_t)nb * sizeof(int32_t));
     }
 
     const int32_t block_topk = cfg_.idx_budget / cfg_.idx_compress;
@@ -896,12 +1052,20 @@ int32_t Qwen4Engine::forward_backbone(
     const bool graph_ok      = opts_.use_hip_graph && !want_topk && (M <= 8) && !use_sparse
                             && (h_out_dev == nullptr || h_out_dev == buf_h_backbone_);
 
+    // Write directly into h_out_dev when requested (eliminates 67 MB D2D copy on prefill & D2D on verify!)
+    float* res_hc = h_out_dev ? h_out_dev : buf_res_hc_;
+
     auto enqueue_backbone = [&](const int32_t* pos_dev) {
         if (pos_dev) {
             HIP_CHECK(hipMemcpyAsync(d_pos_, zc_pos_.host_ptr, sizeof(int32_t), hipMemcpyHostToDevice, stream_));
         }
-        HIP_CHECK(hipMemcpyAsync(buf_sub_out_, zc_tok_emb_.host_ptr, (size_t)M * H * sizeof(float), hipMemcpyHostToDevice, stream_));
-        launch_hc_init(buf_sub_out_, buf_res_hc_, M, H, cfg_.hc_count, stream_);
+        // Zero-copy zc_tok_emb_.dev_ptr on low-M decode/verify (reads 8-64KB once, 0 blit sync!); stage H2D on prefill
+        const float* tok_emb_dev = static_cast<const float*>(zc_tok_emb_.dev_ptr);
+        if (M > 8) {
+            HIP_CHECK(hipMemcpyAsync(buf_sub_out_, zc_tok_emb_.host_ptr, (size_t)M * H * sizeof(float), hipMemcpyHostToDevice, stream_));
+            tok_emb_dev = buf_sub_out_;
+        }
+        launch_hc_init(tok_emb_dev, res_hc, M, H, cfg_.hc_count, stream_);
 
         const bool fuse_final_norm = (compute_all_logits || M == 1);
         for (int il = 0; il < cfg_.num_layers; ++il) {
@@ -915,17 +1079,13 @@ int32_t Qwen4Engine::forward_backbone(
                 next_norm = output_hc_norm_;
                 next_fwht = (output_hc_down_.fmt == WeightFormat::SQ4H_G32);
             }
-            run_decoder_layer(il, layers_[il], caches_[il], buf_res_hc_, start_pos, M,
+            run_decoder_layer(il, layers_[il], caches_[il], res_hc, start_pos, M,
                               commit_immediately, save_replay_bufs, pos_dev, capture_dflash_taps,
                               attn_ready, next_norm, next_fwht);
         }
 
-        if (h_out_dev) {
-            HIP_CHECK(hipMemcpyAsync(h_out_dev, buf_res_hc_, (size_t)M * cfg_.hc_dim() * sizeof(float), hipMemcpyDeviceToDevice, stream_));
-        }
-
         const int32_t n_logit_toks = compute_all_logits ? M : 1;
-        const float*  hc_for_head  = compute_all_logits ? buf_res_hc_ : (buf_res_hc_ + (size_t)(M - 1) * cfg_.hc_dim());
+        const float*  hc_for_head  = compute_all_logits ? res_hc : (res_hc + (size_t)(M - 1) * cfg_.hc_dim());
 
         run_hc_mix(hc_for_head, output_hc_norm_, output_hc_down_, output_hc_up_,
                    false, buf_mixed_, q8_2048_, nullptr, n_logit_toks, /*skip_rmsnorm=*/fuse_final_norm);
@@ -1005,10 +1165,10 @@ int32_t Qwen4Engine::forward_backbone(
         last_best_id = ids_ptr[n_logit_toks - 1];
     }
     if (commit_immediately) {
-        ple_tok_history_.insert(ple_tok_history_.end(), tokens.begin(), tokens.end());
-        committed_tokens_.insert(committed_tokens_.end(), tokens.begin(), tokens.end());
+        ple_tok_history_.insert(ple_tok_history_.end(), tokens, tokens + M);
+        committed_tokens_.insert(committed_tokens_.end(), tokens, tokens + M);
         if ((int32_t)active_kv_tokens_.size() > start_pos) active_kv_tokens_.resize((size_t)start_pos);
-        active_kv_tokens_.insert(active_kv_tokens_.end(), tokens.begin(), tokens.end());
+        active_kv_tokens_.insert(active_kv_tokens_.end(), tokens, tokens + M);
         if (!mtp_.available) active_mtp_valid_ = start_pos + M;
         else active_mtp_valid_ = std::min(active_mtp_valid_, start_pos);
         seq_pos_ = start_pos + M;
@@ -1024,7 +1184,8 @@ int32_t Qwen4Engine::forward_backbone(
 // Built-in MTP Layer (blk.40) Forward Pass
 // ============================================================================
 void Qwen4Engine::forward_mtp(
-    const std::vector<int32_t>& tokens,
+    const int32_t* tokens,
+    int32_t M,
     const float* h_in_dev,
     int32_t start_pos,
     bool use_draft_lm_head,
@@ -1038,12 +1199,12 @@ void Qwen4Engine::forward_mtp(
     const int32_t* batch_prefix_host,
     int32_t n_batch_prefix)
 {
-    const int32_t M = (int32_t)tokens.size();
     const int32_t H = cfg_.hidden_size;
     const bool want_topk = (topk_k > 0);
+    const bool want_head = (want_topk || argmax_ids_host != nullptr || argmax_prob_host != nullptr);
     const bool use_pen   = want_topk && sp && (sp->presence_penalty != 0.0f || sp->repetition_penalty != 1.0f);
 
-    gather_token_embeddings(tokens, static_cast<float*>(zc_tok_emb_.host_ptr));
+    gather_token_embeddings(tokens, M, static_cast<float*>(zc_tok_emb_.host_ptr));
     if (use_pen && batch_prefix_host && n_batch_prefix > 0) {
         int32_t nb = std::min(n_batch_prefix, 16);
         std::memcpy(zc_batch_toks_.host_ptr, batch_prefix_host, (size_t)nb * sizeof(int32_t));
@@ -1053,35 +1214,46 @@ void Qwen4Engine::forward_mtp(
     const bool use_sparse    = ((start_pos + M) / cfg_.idx_compress) > block_topk;
     const bool use_split_kv  = (start_pos + M) > 128;
     const bool want_prob     = (argmax_prob_host != nullptr);
-    const bool graph_ok      = opts_.use_hip_graph && !want_topk && (M == 1) && !use_sparse;
+    const bool graph_ok      = opts_.use_hip_graph && !want_topk && want_head && (M == 1) && !use_sparse;
+    const bool eh_needs_f32  = (mtp_.eh_proj.fmt == WeightFormat::F16 || mtp_.eh_proj.fmt == WeightFormat::F32
+                             || mtp_.eh_proj.fmt == WeightFormat::SQ4H_G32);
 
     auto enqueue_mtp = [&](const float* h_src, float* h_dst, const int32_t* pos_dev) {
         if (pos_dev) {
             HIP_CHECK(hipMemcpyAsync(d_pos_, zc_pos_.host_ptr, sizeof(int32_t), hipMemcpyHostToDevice, stream_));
         }
-        HIP_CHECK(hipMemcpyAsync(buf_sub_out_, zc_tok_emb_.host_ptr, (size_t)M * H * sizeof(float), hipMemcpyHostToDevice, stream_));
 
+        // Zero-copy zc_tok_emb_.dev_ptr on decode/draft (M<=8 -> 1-8 WGs read 8KB once into LDS s_e_row, 0 blit sync!)
+        // Skip dead buf_eh_cat_ F32 writes when eh_proj consumes ActQ8 directly!
+        const float* mtp_emb_dev = static_cast<const float*>(zc_tok_emb_.dev_ptr);
+        if (M > 8) {
+            HIP_CHECK(hipMemcpyAsync(buf_sub_out_, zc_tok_emb_.host_ptr, (size_t)M * H * sizeof(float), hipMemcpyHostToDevice, stream_));
+            mtp_emb_dev = buf_sub_out_;
+        }
         launch_mtp_eh_prep(
-            buf_sub_out_, h_src,
+            mtp_emb_dev, h_src,
             mtp_.enorm, mtp_.hnorm,
-            buf_eh_cat_, q8_4096_, M, H, cfg_.hc_count, cfg_.rms_norm_eps, stream_);
+            eh_needs_f32 ? buf_eh_cat_ : nullptr, q8_4096_, M, H, cfg_.hc_count, cfg_.rms_norm_eps, stream_);
         if (mtp_.eh_proj.fmt == WeightFormat::SQ4H_G32) {
             launch_quantize_act_q8(buf_eh_cat_, q8_4096_, M * cfg_.hc_count, 4096, stream_, /*fwht=*/true);
         }
 
-        launch_linear(mtp_.eh_proj, q8_4096_, buf_eh_cat_, buf_res_hc_, M * cfg_.hc_count, stream_);
+        // For M==1 with distinct h_dst, run eh_proj + blk.40 directly in h_dst (eliminates D2D copy!)
+        const bool direct_dst = (M == 1 && h_dst != nullptr && h_dst != h_src);
+        float* work_hc = direct_dst ? h_dst : buf_res_hc_;
 
-        run_decoder_layer(cfg_.num_layers, mtp_.layer, mtp_cache_, buf_res_hc_, start_pos, M, true, false, pos_dev);
+        launch_linear(mtp_.eh_proj, q8_4096_, eh_needs_f32 ? buf_eh_cat_ : nullptr, work_hc, M * cfg_.hc_count, stream_);
 
-        if (h_dst) {
-            const float* last_h = buf_res_hc_ + (size_t)(M - 1) * cfg_.hc_dim();
-            HIP_CHECK(hipMemcpyAsync(h_dst, last_h, (size_t)cfg_.hc_dim() * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+        run_decoder_layer(cfg_.num_layers, mtp_.layer, mtp_cache_, work_hc, start_pos, M, true, false, pos_dev);
+
+        const float* last_hc = work_hc + (size_t)(M - 1) * cfg_.hc_dim();
+        if (h_dst && !direct_dst) {
+            HIP_CHECK(hipMemcpyAsync(h_dst, last_hc, (size_t)cfg_.hc_dim() * sizeof(float), hipMemcpyDeviceToDevice, stream_));
         }
 
         // Skip LM head completely if caller only wanted to sync MTP KV cache (neither argmax nor topk requested)
-        if (!want_topk && !argmax_ids_host && !argmax_prob_host) return;
+        if (!want_head) return;
 
-        const float* last_hc = buf_res_hc_ + (size_t)(M - 1) * cfg_.hc_dim();
         run_hc_mix(last_hc, mtp_.hc_head_norm, mtp_.hc_head_down, mtp_.hc_head_up,
                    false, buf_mixed_, q8_2048_, nullptr, 1);
 
@@ -1123,9 +1295,22 @@ void Qwen4Engine::forward_mtp(
 
     if (graph_ok) {
         *static_cast<int32_t*>(zc_pos_.host_ptr) = start_pos;
-        HIP_CHECK(hipMemcpyAsync(buf_mtp_h_in_, h_in_dev, (size_t)cfg_.hc_dim() * sizeof(float), hipMemcpyDeviceToDevice, stream_));
-        uint64_t key = (1ULL << 32) | ((uint64_t)use_split_kv << 3) | ((uint64_t)want_prob << 2)
-                     | ((uint64_t)use_draft_lm_head << 1) | 1ULL;
+        // Zero-copy direct ping-pong HIP Graph slots for the 3 hot draft/sync pointer pairs!
+        uint64_t h_mode = 3;
+        const float* g_in  = buf_mtp_h_in_;
+        float*       g_out = buf_mtp_h_out_;
+        if (h_in_dev == buf_h_mtp_a_ && h_out_dev == buf_h_mtp_b_) {
+            h_mode = 0; g_in = buf_h_mtp_a_; g_out = buf_h_mtp_b_;
+        } else if (h_in_dev == buf_h_mtp_b_ && h_out_dev == buf_h_mtp_a_) {
+            h_mode = 1; g_in = buf_h_mtp_b_; g_out = buf_h_mtp_a_;
+        } else if (h_in_dev == buf_h_backbone_ && h_out_dev == buf_h_mtp_a_) {
+            h_mode = 2; g_in = buf_h_backbone_; g_out = buf_h_mtp_a_;
+        } else {
+            HIP_CHECK(hipMemcpyAsync(buf_mtp_h_in_, h_in_dev, (size_t)cfg_.hc_dim() * sizeof(float), hipMemcpyDeviceToDevice, stream_));
+        }
+
+        uint64_t key = (1ULL << 32) | (h_mode << 4) | ((uint64_t)use_split_kv << 3)
+                     | ((uint64_t)want_prob << 2) | ((uint64_t)use_draft_lm_head << 1) | 1ULL;
         auto it = graph_cache_.find(key);
         if (it != graph_cache_.end()) {
             HIP_CHECK(hipGraphLaunch(it->second, stream_));
@@ -1133,17 +1318,17 @@ void Qwen4Engine::forward_mtp(
             hipGraph_t graph = nullptr;
             hipGraphExec_t exec = nullptr;
             HIP_CHECK(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal));
-            enqueue_mtp(buf_mtp_h_in_, buf_mtp_h_out_, d_pos_);
+            enqueue_mtp(g_in, g_out, d_pos_);
             HIP_CHECK(hipStreamEndCapture(stream_, &graph));
             HIP_CHECK(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
             HIP_CHECK(hipGraphDestroy(graph));
             graph_cache_[key] = exec;
             HIP_CHECK(hipGraphLaunch(exec, stream_));
         } else {
-            enqueue_mtp(buf_mtp_h_in_, buf_mtp_h_out_, d_pos_);
+            enqueue_mtp(g_in, g_out, d_pos_);
             graph_warmed_.insert(key);
         }
-        if (h_out_dev) {
+        if (h_mode == 3 && h_out_dev) {
             HIP_CHECK(hipMemcpyAsync(h_out_dev, buf_mtp_h_out_, (size_t)cfg_.hc_dim() * sizeof(float), hipMemcpyDeviceToDevice, stream_));
         }
     } else {
@@ -1207,7 +1392,7 @@ void Qwen4Engine::dflash2_draft(int32_t anchor_tok, int32_t pos, int32_t* draft_
     const int32_t I  = dc.intermediate_size;
 
     // 1. Stage [anchor_emb, MASK_emb x D1] into buf_df_x_ (only 1 host gather!)
-    gather_token_embeddings({anchor_tok}, static_cast<float*>(zc_tok_emb_.host_ptr));
+    gather_token_embeddings(&anchor_tok, 1, static_cast<float*>(zc_tok_emb_.host_ptr));
     HIP_CHECK(hipMemcpyAsync(buf_df_x_, zc_tok_emb_.host_ptr, (size_t)H * sizeof(float), hipMemcpyHostToDevice, stream_));
     HIP_CHECK(hipMemcpyAsync(buf_df_x_ + H, df_cache_.mask_emb_dev, (size_t)D1 * H * sizeof(float), hipMemcpyDeviceToDevice, stream_));
 
@@ -1312,23 +1497,21 @@ void Qwen4Engine::commit_speculative_states(int32_t n_accept, int32_t total_veri
     }
 
     // Partial accept: update committed buffers IN PLACE (keeping parity fixed for HIP Graph stability!)
-    const size_t conv_bytes = (size_t)cfg_.gdn_qkv_dim() * (cfg_.gdn_conv_kernel - 1) * sizeof(float);
-    for (auto& c : caches_) {
-        if (!c.is_recurrent) continue;
-        launch_gdn_state_replay(
-            c.replay_k, c.replay_v, c.replay_beta, c.replay_decay,
-            c.gdn_state_comm, n_accept, cfg_.gdn_num_k_heads, cfg_.gdn_num_v_heads, cfg_.gdn_head_dim, stream_);
-        launch_conv_state_rewind(
-            c.replay_qkvz, c.conv_state_comm, c.conv_state_tent,
-            n_accept, cfg_.gdn_qkv_dim(), 12288, cfg_.gdn_conv_kernel - 1, stream_);
-        HIP_CHECK(hipMemcpyAsync(c.conv_state_comm, c.conv_state_tent, conv_bytes, hipMemcpyDeviceToDevice, stream_));
+    // Batched 30-layer GDN replay + 30-layer in-place SoA conv rewind + 1 in-place PLE rewind:
+    // Collapses 92 GPU dispatches (61 kernels + 31 D2D memcpys) -> 3 kernel launches, 0 memcpys!
+    if (n_gdn_layers_ > 0) {
+        const GdnReplayLayerDesc* descs = d_gdn_replay_desc_[state_parity_ & 1];
+        launch_gdn_state_replay_batched(
+            descs, n_gdn_layers_, n_accept,
+            cfg_.gdn_num_k_heads, cfg_.gdn_num_v_heads, cfg_.gdn_head_dim, stream_);
+        launch_conv_state_rewind_batched(
+            descs, n_gdn_layers_, n_accept,
+            cfg_.gdn_qkv_dim(), 12288, cfg_.gdn_conv_kernel - 1, stream_);
     }
     if (ple_embd_src_) {
-        const size_t ple_bytes = (size_t)cfg_.hc_dim() * (cfg_.ple_conv_kernel - 1) * cfg_.ple_ngram_size * sizeof(float);
         launch_conv_state_rewind(
-            ple_replay_in_, ple_conv_comm_, ple_conv_tent_,
+            ple_replay_in_, ple_conv_comm_, ple_conv_comm_,
             n_accept, cfg_.hc_dim(), cfg_.hc_dim(), (cfg_.ple_conv_kernel - 1) * cfg_.ple_ngram_size, stream_);
-        HIP_CHECK(hipMemcpyAsync(ple_conv_comm_, ple_conv_tent_, ple_bytes, hipMemcpyDeviceToDevice, stream_));
     }
 }
 
@@ -1474,6 +1657,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
     stats.prompt_tokens = (int32_t)prompt_ids.size();
     std::vector<int32_t> generated;
     if (prompt_ids.empty() || max_new_tokens <= 0) return generated;
+    generated.reserve(std::min(max_new_tokens, 4096));
     if ((int32_t)prompt_ids.size() + 16 >= cfg_.max_context) {
         fprintf(stderr, "[strix-qwen4] Prompt length (%zu tokens) exceeds allocated max_context (%d). Increase -c / --ctx.\n",
                 prompt_ids.size(), cfg_.max_context);
@@ -1590,7 +1774,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
     double t_pf0 = now_ms();
     if (prefill_start > 0 && use_mtp) {
         // Sync the 1 boundary MTP position (prefill_start - 1) using saved h_backbone[prefill_start - 1]
-        forward_mtp({prompt_ids[prefill_start]}, buf_h_last_committed_, prefill_start - 1,
+        forward_mtp(&prompt_ids[prefill_start], 1, buf_h_last_committed_, prefill_start - 1,
                     true, nullptr, nullptr, nullptr);
         mtp_pos_ = prefill_start;
         active_mtp_valid_ = prefill_start;
@@ -1608,6 +1792,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
     const int32_t df_commit_start = use_df2 ? std::max(0, L - dflash_.cfg.sliding_window) : 0;
     if (use_df2) df_cache_.min_valid_pos = df_commit_start;
 
+    std::vector<int32_t> mtp_last_chunk_toks;
     size_t sp_idx = 0;
     bool cancelled_prefill = false;
 
@@ -1632,20 +1817,20 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
         }
 
         const int32_t len = next_end - off;
-        std::vector<int32_t> chunk(prompt_ids.begin() + off, prompt_ids.begin() + next_end);
+        const int32_t* chunk_ptr = prompt_ids.data() + off;
         const bool is_last = (next_end == L);
         float* h_save = use_mtp ? buf_h_backbone_ : nullptr;
         int32_t ov_lo = use_df2 ? std::max(off, df_commit_start) : next_end;
         bool tap_chunk = use_df2 && (ov_lo < next_end);
 
         if (is_last && !is_greedy) {
-            forward_backbone(chunk, off, true, false, false, h_save, nullptr, tap_chunk,
+            forward_backbone(chunk_ptr, len, off, true, false, false, h_save, nullptr, tap_chunk,
                              topk_k, &sampling, tmp_topk_v, tmp_topk_i, 0);
             TopKDist p0;
             build_sampling_dist(tmp_topk_v, tmp_topk_i, topk_k, sampling, p0);
             next_tok = sample_from_dist(p0, rng);
         } else {
-            next_tok = forward_backbone(chunk, off, true, false, false, h_save, nullptr, tap_chunk);
+            next_tok = forward_backbone(chunk_ptr, len, off, true, false, false, h_save, nullptr, tap_chunk);
         }
 
         if ((is_last || hit_cp) && use_mtp) {
@@ -1664,26 +1849,34 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
             HIP_CHECK(hipStreamSynchronize(stream_));
         }
 
-        // Sync MTP KV cache on this prompt chunk!
+        // Sync MTP KV cache on this prompt chunk (zero-copy pointer on intermediate chunks!)
         if (use_mtp) {
-            std::vector<int32_t> mtp_toks(len);
-            for (int32_t i = 0; i < len; ++i) {
-                int32_t nxt_idx = off + i + 1;
-                mtp_toks[i] = (nxt_idx < L) ? prompt_ids[nxt_idx] : next_tok;
-            }
-            if (is_last && !is_greedy) {
-                mark_seen(next_tok);
-                forward_mtp(mtp_toks, buf_h_backbone_, off, true, buf_h_mtp_a_,
-                            nullptr, nullptr, topk_k, &sampling, tmp_topk_v, tmp_topk_i, nullptr, 0);
-                build_sampling_dist(tmp_topk_v, tmp_topk_i, topk_k, sampling, first_draft_dist);
-                first_draft_tok  = sample_from_dist(first_draft_dist, rng, &first_draft_prob);
-                first_draft_conf = first_draft_dist.probs[0];
-            } else if (is_last) {
-                forward_mtp(mtp_toks, buf_h_backbone_, off, true, buf_h_mtp_a_,
-                            &first_draft_tok, adaptive_mtp ? &first_draft_conf : nullptr);
+            if (!is_last) {
+                // Intermediate prefill chunk: prompt_ids[off+1 .. off+len] is already contiguous!
+                forward_mtp(prompt_ids.data() + off + 1, len, buf_h_backbone_, off, true, nullptr, nullptr, nullptr);
             } else {
-                // Intermediate prefill chunk: sync MTP KV cache only (skip LM head!)
-                forward_mtp(mtp_toks, buf_h_backbone_, off, true, nullptr, nullptr, nullptr);
+                int32_t stack_mtp[16];
+                int32_t* mtp_ptr = stack_mtp;
+                if (len > 16) {
+                    mtp_last_chunk_toks.resize(len);
+                    mtp_ptr = mtp_last_chunk_toks.data();
+                }
+                if (len > 1) {
+                    std::memcpy(mtp_ptr, prompt_ids.data() + off + 1, (size_t)(len - 1) * sizeof(int32_t));
+                }
+                mtp_ptr[len - 1] = next_tok;
+
+                if (!is_greedy) {
+                    mark_seen(next_tok);
+                    forward_mtp(mtp_ptr, len, buf_h_backbone_, off, true, buf_h_mtp_a_,
+                                nullptr, nullptr, topk_k, &sampling, tmp_topk_v, tmp_topk_i, nullptr, 0);
+                    build_sampling_dist(tmp_topk_v, tmp_topk_i, topk_k, sampling, first_draft_dist);
+                    first_draft_tok  = sample_from_dist(first_draft_dist, rng, &first_draft_prob);
+                    first_draft_conf = first_draft_dist.probs[0];
+                } else {
+                    forward_mtp(mtp_ptr, len, buf_h_backbone_, off, true, buf_h_mtp_a_,
+                                &first_draft_tok, adaptive_mtp ? &first_draft_conf : nullptr);
+                }
             }
             mtp_pos_ = next_end;
             active_mtp_valid_ = next_end;
@@ -1718,10 +1911,9 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
     }
 
     // Helper to finalize MTP state cleanly at end-of-turn & save post-generation checkpoint!
-    auto finalize_mtp_prefix_state = [&](const std::vector<int32_t>& verify_batch, int32_t prev_seq_pos, int32_t n_commit) {
+    auto finalize_mtp_prefix_state = [&](const int32_t* verify_batch, int32_t prev_seq_pos, int32_t n_commit) {
         if (n_commit > 1) {
-            std::vector<int32_t> tail_toks(verify_batch.begin() + 1, verify_batch.begin() + n_commit);
-            forward_mtp(tail_toks, buf_h_backbone_, prev_seq_pos, true, nullptr, nullptr, nullptr);
+            forward_mtp(verify_batch + 1, n_commit - 1, buf_h_backbone_, prev_seq_pos, true, nullptr, nullptr, nullptr);
         }
         const float* last_h = buf_h_backbone_ + (size_t)(n_commit - 1) * cfg_.hc_dim();
         HIP_CHECK(hipMemcpyAsync(buf_h_last_committed_, last_h,
@@ -1736,7 +1928,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
     };
 
     // ------------------------------------------------------------------------
-    // 2. Decode Loop
+    // 2. Decode Loop (100% Zero-Allocation Hot Loop!)
     // ------------------------------------------------------------------------
     double t_dec0 = now_ms();
 
@@ -1745,21 +1937,20 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
         const int32_t max_B = dflash_.cfg.block_size;
         int32_t cur_B = dflash_.active_block;
         float ema_matched = 3.0f;
-        std::vector<int32_t> verify_batch(cur_B, 0);
-        std::vector<int32_t> target_toks(cur_B, 0);
+        int32_t verify_batch[16];
+        int32_t target_toks[16];
 
         double td0 = now_ms();
         verify_batch[0] = next_tok;
-        dflash2_draft(next_tok, seq_pos_, verify_batch.data() + 1, true, cur_B);
+        dflash2_draft(next_tok, seq_pos_, verify_batch + 1, true, cur_B);
         stats.draft_ms += (now_ms() - td0);
 
         while ((int32_t)generated.size() < max_new_tokens && seq_pos_ + cur_B + 1 < cfg_.max_context) {
             const int32_t B  = cur_B;
             const int32_t D1 = B - 1;
-            target_toks.resize(B);
 
             double tv0 = now_ms();
-            forward_backbone(verify_batch, seq_pos_, false, true, true, nullptr, target_toks.data(), true);
+            forward_backbone(verify_batch, B, seq_pos_, false, true, true, nullptr, target_toks, true);
             stats.verify_ms += (now_ms() - tv0);
 
             int32_t n_matched = 0;
@@ -1823,18 +2014,17 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
             stats.commit_ms += (now_ms() - tc0);
 
             double td1 = now_ms();
-            verify_batch.resize(cur_B);
             verify_batch[0] = next_tok;
-            dflash2_draft(next_tok, seq_pos_, verify_batch.data() + 1, true, cur_B);
+            dflash2_draft(next_tok, seq_pos_, verify_batch + 1, true, cur_B);
             stats.draft_ms += (now_ms() - td1);
         }
     } else if (!use_mtp) {
         // Standard 1-token bare-metal decode (greedy or exact Top-K sampled)
         while ((int32_t)generated.size() < max_new_tokens && seq_pos_ + 1 < cfg_.max_context) {
             if (is_greedy) {
-                next_tok = forward_backbone({next_tok}, seq_pos_, true, false, false, nullptr, nullptr);
+                next_tok = forward_backbone(&next_tok, 1, seq_pos_, true, false, false, nullptr, nullptr);
             } else {
-                forward_backbone({next_tok}, seq_pos_, true, false, false, nullptr, nullptr, false,
+                forward_backbone(&next_tok, 1, seq_pos_, true, false, false, nullptr, nullptr, false,
                                  topk_k, &sampling, tmp_topk_v, tmp_topk_i, 0);
                 TopKDist p_cur;
                 build_sampling_dist(tmp_topk_v, tmp_topk_i, topk_k, sampling, p_cur);
@@ -1856,14 +2046,16 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
         float   mtp_cal     = 0.85f;
         float* h_cur  = buf_h_mtp_a_;
         float* h_next = buf_h_mtp_b_;
+        int32_t verify_batch[16];
+        int32_t target_toks[16];
+        int32_t mtp_sync_toks[16];
 
         while ((int32_t)generated.size() < max_new_tokens && seq_pos_ + 3 < cfg_.max_context) {
             const int32_t step_max_k = std::min(K, std::max(1, cfg_.max_context - seq_pos_ - 3));
             double td0 = now_ms();
-            std::vector<int32_t> verify_batch;
-            verify_batch.reserve(step_max_k + 1);
-            verify_batch.push_back(next_tok);
-            verify_batch.push_back(first_draft);
+            int32_t vb_len = 0;
+            verify_batch[vb_len++] = next_tok;
+            verify_batch[vb_len++] = first_draft;
 
             int32_t draft_pos = mtp_pos_;
             int32_t prev_d = first_draft;
@@ -1874,20 +2066,19 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
                 if (adaptive_mtp && p_cum < stop_prob) break;
                 int32_t next_d = 0;
                 float   next_p = 1.0f;
-                forward_mtp({prev_d}, h_cur, draft_pos, true, h_next, &next_d, adaptive_mtp ? &next_p : nullptr);
-                verify_batch.push_back(next_d);
+                forward_mtp(&prev_d, 1, h_cur, draft_pos, true, h_next, &next_d, adaptive_mtp ? &next_p : nullptr);
+                verify_batch[vb_len++] = next_d;
                 prev_d = next_d;
                 p_cum *= (next_p * mtp_cal);
                 draft_pos++;
                 std::swap(h_cur, h_next);
             }
-            const int32_t cur_k = (int32_t)verify_batch.size() - 1;
+            const int32_t cur_k = vb_len - 1;
             double dt_draft = now_ms() - td0;
             stats.draft_ms += dt_draft;
 
             double tv0 = now_ms();
-            std::vector<int32_t> target_toks(cur_k + 1, 0);
-            forward_backbone(verify_batch, seq_pos_, false, true, true, buf_h_backbone_, target_toks.data());
+            forward_backbone(verify_batch, vb_len, seq_pos_, false, true, true, buf_h_backbone_, target_toks);
             double dt_verify = now_ms() - tv0;
             stats.verify_ms += dt_verify;
 
@@ -1911,8 +2102,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
             double tc0 = now_ms();
             bool hit_stop = false;
             int32_t n_commit = 1; // verify_batch[0] was emitted on previous step
-            std::vector<int32_t> mtp_sync_toks;
-            mtp_sync_toks.reserve(n_matched + 1);
+            int32_t mtp_sync_len = 0;
             for (int32_t i = 0; i < n_matched; ++i) {
                 int32_t tok = verify_batch[i + 1];
                 if ((int32_t)generated.size() >= max_new_tokens) { hit_stop = true; break; }
@@ -1920,7 +2110,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
                 bool stop_tok = tok_.is_stop_token(tok);
                 bool cont = (!on_token) ? true : on_token(tok);
                 if (stop_tok || !cont) { hit_stop = true; break; }
-                mtp_sync_toks.push_back(tok);
+                mtp_sync_toks[mtp_sync_len++] = tok;
                 n_commit = i + 2;
             }
             if (!hit_stop) {
@@ -1929,7 +2119,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
                     bool stop_tok = tok_.is_stop_token(new_root);
                     bool cont = (!on_token) ? true : on_token(new_root);
                     if (stop_tok || !cont) hit_stop = true;
-                    else mtp_sync_toks.push_back(new_root);
+                    else mtp_sync_toks[mtp_sync_len++] = new_root;
                 } else {
                     hit_stop = true;
                 }
@@ -1953,7 +2143,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
                 break;
             }
 
-            forward_mtp(mtp_sync_toks, buf_h_backbone_, prev_seq_pos, true, buf_h_mtp_a_,
+            forward_mtp(mtp_sync_toks, mtp_sync_len, buf_h_backbone_, prev_seq_pos, true, buf_h_mtp_a_,
                         &first_draft, adaptive_mtp ? &first_prob : nullptr);
             double dt_commit = now_ms() - tc0;
             stats.commit_ms += dt_commit;
@@ -1982,18 +2172,19 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
         float*   h_cur          = buf_h_mtp_a_;
         float*   h_next         = buf_h_mtp_b_;
 
-        std::vector<TopKDist> draft_dists(8);
-        std::vector<float>    draft_probs(8);
-        std::vector<float>    target_topk_v((size_t)8 * topk_k);
-        std::vector<int32_t>  target_topk_i((size_t)8 * topk_k);
+        TopKDist draft_dists[8];
+        float    draft_probs[8];
+        float    target_topk_v[8 * TOPK_MAX_K];
+        int32_t  target_topk_i[8 * TOPK_MAX_K];
+        int32_t  verify_batch[16];
+        int32_t  mtp_sync_toks[16];
 
         while ((int32_t)generated.size() < max_new_tokens && seq_pos_ + 3 < cfg_.max_context) {
             const int32_t step_max_k = std::min(K, std::max(1, cfg_.max_context - seq_pos_ - 3));
             double td0 = now_ms();
-            std::vector<int32_t> verify_batch;
-            verify_batch.reserve(step_max_k + 1);
-            verify_batch.push_back(next_tok);
-            verify_batch.push_back(first_draft);
+            int32_t vb_len = 0;
+            verify_batch[vb_len++] = next_tok;
+            verify_batch[vb_len++] = first_draft;
 
             draft_dists[0] = cur_first_dist;
             draft_probs[0] = first_d_prob;
@@ -2005,27 +2196,27 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
 
             for (int32_t s = 1; s < step_max_k; ++s) {
                 if (adaptive_mtp && p_cum < stop_prob) break;
-                forward_mtp({prev_d}, h_cur, draft_pos, true, h_next,
+                forward_mtp(&prev_d, 1, h_cur, draft_pos, true, h_next,
                             nullptr, nullptr, topk_k, &sampling, tmp_topk_v, tmp_topk_i,
-                            verify_batch.data(), (int32_t)verify_batch.size());
+                            verify_batch, vb_len);
                 build_sampling_dist(tmp_topk_v, tmp_topk_i, topk_k, sampling, draft_dists[s]);
                 float dq = 1.0f;
                 int32_t next_d = sample_from_dist(draft_dists[s], rng, &dq);
                 draft_probs[s] = dq;
-                verify_batch.push_back(next_d);
+                verify_batch[vb_len++] = next_d;
                 prev_d = next_d;
                 p_cum *= (draft_dists[s].probs[0] * mtp_cal);
                 draft_pos++;
                 std::swap(h_cur, h_next);
             }
-            const int32_t cur_k = (int32_t)verify_batch.size() - 1;
+            const int32_t cur_k = vb_len - 1;
             double dt_draft = now_ms() - td0;
             stats.draft_ms += dt_draft;
 
             // Parallel Backbone Verification Pass -> exact top-K target logits for all (cur_k + 1) rows!
             double tv0 = now_ms();
-            forward_backbone(verify_batch, seq_pos_, false, true, true, buf_h_backbone_, nullptr, false,
-                             topk_k, &sampling, target_topk_v.data(), target_topk_i.data(), cur_k + 1);
+            forward_backbone(verify_batch, vb_len, seq_pos_, false, true, true, buf_h_backbone_, nullptr, false,
+                             topk_k, &sampling, target_topk_v, target_topk_i, cur_k + 1);
             double dt_verify = now_ms() - tv0;
             stats.verify_ms += dt_verify;
 
@@ -2035,8 +2226,8 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
             bool    rejected  = false;
             TopKDist p_cur;
             for (int32_t s = 0; s < cur_k; ++s) {
-                build_sampling_dist(target_topk_v.data() + (size_t)s * topk_k,
-                                    target_topk_i.data() + (size_t)s * topk_k,
+                build_sampling_dist(target_topk_v + (size_t)s * topk_k,
+                                    target_topk_i + (size_t)s * topk_k,
                                     topk_k, sampling, p_cur);
                 int32_t x_s = verify_batch[s + 1];
                 float   p_x = lookup_prob(p_cur, x_s);
@@ -2051,8 +2242,8 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
                 }
             }
             if (!rejected) {
-                build_sampling_dist(target_topk_v.data() + (size_t)cur_k * topk_k,
-                                    target_topk_i.data() + (size_t)cur_k * topk_k,
+                build_sampling_dist(target_topk_v + (size_t)cur_k * topk_k,
+                                    target_topk_i + (size_t)cur_k * topk_k,
                                     topk_k, sampling, p_cur);
                 new_root = sample_from_dist(p_cur, rng);
             }
@@ -2070,8 +2261,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
             double tc0 = now_ms();
             bool hit_stop = false;
             int32_t n_commit = 1;
-            std::vector<int32_t> mtp_sync_toks;
-            mtp_sync_toks.reserve(n_matched + 1);
+            int32_t mtp_sync_len = 0;
             for (int32_t i = 0; i < n_matched; ++i) {
                 int32_t tok = verify_batch[i + 1];
                 if ((int32_t)generated.size() >= max_new_tokens) { hit_stop = true; break; }
@@ -2080,7 +2270,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
                 bool stop_tok = tok_.is_stop_token(tok);
                 bool cont = (!on_token) ? true : on_token(tok);
                 if (stop_tok || !cont) { hit_stop = true; break; }
-                mtp_sync_toks.push_back(tok);
+                mtp_sync_toks[mtp_sync_len++] = tok;
                 n_commit = i + 2;
             }
             if (!hit_stop) {
@@ -2090,7 +2280,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
                     bool stop_tok = tok_.is_stop_token(new_root);
                     bool cont = (!on_token) ? true : on_token(new_root);
                     if (stop_tok || !cont) hit_stop = true;
-                    else mtp_sync_toks.push_back(new_root);
+                    else mtp_sync_toks[mtp_sync_len++] = new_root;
                 } else {
                     hit_stop = true;
                 }
@@ -2115,7 +2305,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
             }
 
             // Sync all n_commit exact (tok, h_backbone) pairs & sample next step's first draft token!
-            forward_mtp(mtp_sync_toks, buf_h_backbone_, prev_seq_pos, true, buf_h_mtp_a_,
+            forward_mtp(mtp_sync_toks, mtp_sync_len, buf_h_backbone_, prev_seq_pos, true, buf_h_mtp_a_,
                         nullptr, nullptr, topk_k, &sampling, tmp_topk_v, tmp_topk_i, nullptr, 0);
             build_sampling_dist(tmp_topk_v, tmp_topk_i, topk_k, sampling, cur_first_dist);
             first_draft  = sample_from_dist(cur_first_dist, rng, &first_d_prob);
@@ -2160,8 +2350,7 @@ Qwen4Engine::PplResult Qwen4Engine::eval_perplexity(const std::vector<int32_t>& 
 
     for (int32_t off = 0; off + 1 < N; ) {
         int32_t len = std::min(chunk_m, N - 1 - off);
-        std::vector<int32_t> chunk(tokens.begin() + off, tokens.begin() + off + len);
-        forward_backbone(chunk, off, true, false, true, nullptr, nullptr);
+        forward_backbone(tokens.data() + off, len, off, true, false, true, nullptr, nullptr);
         HIP_CHECK(hipMemcpy(host_logits.data(), buf_logits_, (size_t)len * V * sizeof(float), hipMemcpyDeviceToHost));
         for (int32_t m = 0; m < len; ++m) {
             int32_t target = tokens[off + m + 1];

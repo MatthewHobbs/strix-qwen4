@@ -478,16 +478,18 @@ WeightMatrix repack_tensor_to_gpu(
     }
     wm.fmt = dst_fmt;
 
+    auto align64 = [](size_t v) -> size_t { return (v + 63ULL) & ~63ULL; };
+
     // 1. F32 target
     if (dst_fmt == WeightFormat::F32) {
         size_t bytes = (size_t)total_rows * wm.K * 4;
-        std::vector<float> tmp((size_t)total_rows * wm.K);
+        float* h_tmp = static_cast<float*>(acquire_repack_staging(bytes));
         #pragma omp parallel for schedule(static) if(total_rows >= 64)
         for (int64_t r = 0; r < total_rows; ++r) {
-            dequant_gguf_row(src.type, src.data + r * src_row_bytes, tmp.data() + r * wm.K, wm.K);
+            dequant_gguf_row(src.type, src.data + r * src_row_bytes, h_tmp + r * wm.K, wm.K);
         }
         wm.qs = pool.alloc(bytes);
-        gpu_memcpy_h2d(wm.qs, tmp.data(), bytes);
+        gpu_memcpy_h2d(wm.qs, h_tmp, bytes);
         wm.stride_qs = (size_t)wm.N * wm.K * 4;
         wm.total_bytes = bytes;
         return wm;
@@ -496,20 +498,26 @@ WeightMatrix repack_tensor_to_gpu(
     // 2. F16 target
     if (dst_fmt == WeightFormat::F16) {
         size_t bytes = (size_t)total_rows * wm.K * 2;
-        std::vector<uint16_t> tmp((size_t)total_rows * wm.K);
-        #pragma omp parallel for schedule(static) if(total_rows >= 64)
-        for (int64_t r = 0; r < total_rows; ++r) {
-            if (src.type == GgmlType::F16) {
-                std::memcpy(tmp.data() + r * wm.K, src.data + r * src_row_bytes, (size_t)wm.K * 2);
-            } else {
+        uint16_t* h_tmp = static_cast<uint16_t*>(acquire_repack_staging(bytes));
+        if (src.type == GgmlType::F16) {
+            #pragma omp parallel for schedule(static) if(total_rows >= 64)
+            for (int64_t r = 0; r < total_rows; ++r) {
+                std::memcpy(h_tmp + r * wm.K, src.data + r * src_row_bytes, (size_t)wm.K * 2);
+            }
+        } else {
+            #pragma omp parallel if(total_rows >= 64)
+            {
                 std::vector<float> frow(wm.K);
-                dequant_gguf_row(src.type, src.data + r * src_row_bytes, frow.data(), wm.K);
-                uint16_t* dst_r = tmp.data() + r * wm.K;
-                for (int32_t k = 0; k < wm.K; ++k) dst_r[k] = fp32_to_fp16(frow[k]);
+                #pragma omp for schedule(static)
+                for (int64_t r = 0; r < total_rows; ++r) {
+                    dequant_gguf_row(src.type, src.data + r * src_row_bytes, frow.data(), wm.K);
+                    uint16_t* dst_r = h_tmp + r * wm.K;
+                    for (int32_t k = 0; k < wm.K; ++k) dst_r[k] = fp32_to_fp16(frow[k]);
+                }
             }
         }
         wm.qs = pool.alloc(bytes);
-        gpu_memcpy_h2d(wm.qs, tmp.data(), bytes);
+        gpu_memcpy_h2d(wm.qs, h_tmp, bytes);
         wm.stride_qs = (size_t)wm.N * wm.K * 2;
         wm.total_bytes = bytes;
         return wm;
@@ -521,14 +529,16 @@ WeightMatrix repack_tensor_to_gpu(
     if (dst_fmt == WeightFormat::SQ8_G32) {
         size_t qs_bytes = (size_t)total_rows * wm.K;
         size_t sc_bytes = (size_t)total_rows * n_groups32 * 2;
-        std::vector<int8_t>   h_qs(qs_bytes);
-        std::vector<uint16_t> h_sc((size_t)total_rows * n_groups32);
+        size_t off_sc   = align64(qs_bytes);
+        uint8_t*  stg   = static_cast<uint8_t*>(acquire_repack_staging(off_sc + sc_bytes));
+        int8_t*   h_qs  = reinterpret_cast<int8_t*>(stg);
+        uint16_t* h_sc  = reinterpret_cast<uint16_t*>(stg + off_sc);
 
         #pragma omp parallel for schedule(static) if(total_rows >= 64)
         for (int64_t r = 0; r < total_rows; ++r) {
             const uint8_t* srow = src.data + r * src_row_bytes;
-            int8_t*   dqs = h_qs.data() + r * wm.K;
-            uint16_t* dsc = h_sc.data() + r * n_groups32;
+            int8_t*   dqs = h_qs + r * wm.K;
+            uint16_t* dsc = h_sc + r * n_groups32;
             for (int32_t g = 0; g < n_groups32; ++g) {
                 const uint8_t* blk = srow + g * 34;
                 std::memcpy(&dsc[g], blk, 2);
@@ -537,8 +547,8 @@ WeightMatrix repack_tensor_to_gpu(
         }
         wm.qs     = pool.alloc(qs_bytes);
         wm.scales = pool.alloc(sc_bytes);
-        gpu_memcpy_h2d(wm.qs,     h_qs.data(), qs_bytes);
-        gpu_memcpy_h2d(wm.scales, h_sc.data(), sc_bytes);
+        gpu_memcpy_h2d(wm.qs,     h_qs, qs_bytes);
+        gpu_memcpy_h2d(wm.scales, h_sc, sc_bytes);
         wm.stride_qs     = (size_t)wm.N * wm.K;
         wm.stride_scales = (size_t)wm.N * n_groups32 * 2;
         wm.total_bytes   = qs_bytes + sc_bytes;
@@ -550,15 +560,17 @@ WeightMatrix repack_tensor_to_gpu(
         const int32_t nb256 = wm.K / 256;
         size_t qs_bytes = (size_t)total_rows * (wm.K / 2);
         size_t sb_bytes = (size_t)total_rows * nb256 * 16; // 16B compact super-block scales (4.50 bpw!)
-        std::vector<uint8_t>  h_qs(qs_bytes);
-        std::vector<uint32_t> h_sb((size_t)total_rows * nb256 * 4);
+        size_t off_sb   = align64(qs_bytes);
+        uint8_t*  stg   = static_cast<uint8_t*>(acquire_repack_staging(off_sb + sb_bytes));
+        uint8_t*  h_qs  = stg;
+        uint32_t* h_sb  = reinterpret_cast<uint32_t*>(stg + off_sb);
 
         if (src.type == GgmlType::Q4_K && !force_sq4a) {
             #pragma omp parallel for schedule(static) if(total_rows >= 64)
             for (int64_t r = 0; r < total_rows; ++r) {
                 const uint8_t* srow = src.data + r * src_row_bytes;
-                uint8_t*  dqs = h_qs.data() + r * (wm.K / 2);
-                uint32_t* dsb = h_sb.data() + r * (nb256 * 4);
+                uint8_t*  dqs = h_qs + r * (wm.K / 2);
+                uint32_t* dsb = h_sb + r * (nb256 * 4);
                 for (int32_t b = 0; b < nb256; ++b) {
                     const uint8_t* blk = srow + b * 144;
                     uint16_t dh, dmh;
@@ -591,8 +603,8 @@ WeightMatrix repack_tensor_to_gpu(
                 #pragma omp for schedule(static)
                 for (int64_t r = 0; r < total_rows; ++r) {
                     dequant_gguf_row(src.type, src.data + r * src_row_bytes, frow.data(), wm.K);
-                    uint8_t*  dqs = h_qs.data() + r * (wm.K / 2);
-                    uint32_t* dsb = h_sb.data() + r * (nb256 * 4);
+                    uint8_t*  dqs = h_qs + r * (wm.K / 2);
+                    uint32_t* dsb = h_sb + r * (nb256 * 4);
                     for (int32_t b = 0; b < nb256; ++b) {
                         quantize_sq4a_superblock256(frow.data() + b * 256, dqs + b * 128, dsb + b * 4);
                     }
@@ -601,8 +613,8 @@ WeightMatrix repack_tensor_to_gpu(
         }
         wm.qs     = pool.alloc(qs_bytes);
         wm.scales = pool.alloc(sb_bytes);
-        gpu_memcpy_h2d(wm.qs,     h_qs.data(), qs_bytes);
-        gpu_memcpy_h2d(wm.scales, h_sb.data(), sb_bytes);
+        gpu_memcpy_h2d(wm.qs,     h_qs, qs_bytes);
+        gpu_memcpy_h2d(wm.scales, h_sb, sb_bytes);
         wm.stride_qs     = (size_t)wm.N * (wm.K / 2);
         wm.stride_scales = (size_t)wm.N * nb256 * 16;
         wm.total_bytes   = qs_bytes + sb_bytes;
@@ -615,16 +627,19 @@ WeightMatrix repack_tensor_to_gpu(
         size_t ql_bytes = (size_t)total_rows * (wm.K / 2);
         size_t qh_bytes = (size_t)total_rows * n_groups32 * 4;
         size_t sb_bytes = (size_t)total_rows * nb256 * 16;
-        std::vector<uint8_t>  h_ql(ql_bytes);
-        std::vector<uint32_t> h_qh((size_t)total_rows * n_groups32);
-        std::vector<uint32_t> h_sb((size_t)total_rows * nb256 * 4);
+        size_t off_qh   = align64(ql_bytes);
+        size_t off_sb   = align64(off_qh + qh_bytes);
+        uint8_t*  stg   = static_cast<uint8_t*>(acquire_repack_staging(off_sb + sb_bytes));
+        uint8_t*  h_ql  = stg;
+        uint32_t* h_qh  = reinterpret_cast<uint32_t*>(stg + off_qh);
+        uint32_t* h_sb  = reinterpret_cast<uint32_t*>(stg + off_sb);
 
         #pragma omp parallel for schedule(static) if(total_rows >= 64)
         for (int64_t r = 0; r < total_rows; ++r) {
             const uint8_t* srow = src.data + r * src_row_bytes;
-            uint8_t*  dql = h_ql.data() + r * (wm.K / 2);
-            uint32_t* dqh = h_qh.data() + r * n_groups32;
-            uint32_t* dsb = h_sb.data() + r * (nb256 * 4);
+            uint8_t*  dql = h_ql + r * (wm.K / 2);
+            uint32_t* dqh = h_qh + r * n_groups32;
+            uint32_t* dsb = h_sb + r * (nb256 * 4);
             for (int32_t b = 0; b < nb256; ++b) {
                 const uint8_t* blk = srow + b * 176;
                 uint16_t dh, dmh;
@@ -657,9 +672,9 @@ WeightMatrix repack_tensor_to_gpu(
         wm.qs     = pool.alloc(ql_bytes);
         wm.qh     = pool.alloc(qh_bytes);
         wm.scales = pool.alloc(sb_bytes);
-        gpu_memcpy_h2d(wm.qs,     h_ql.data(), ql_bytes);
-        gpu_memcpy_h2d(wm.qh,     h_qh.data(), qh_bytes);
-        gpu_memcpy_h2d(wm.scales, h_sb.data(), sb_bytes);
+        gpu_memcpy_h2d(wm.qs,     h_ql, ql_bytes);
+        gpu_memcpy_h2d(wm.qh,     h_qh, qh_bytes);
+        gpu_memcpy_h2d(wm.scales, h_sb, sb_bytes);
         wm.stride_qs     = (size_t)wm.N * (wm.K / 2);
         wm.stride_qh     = (size_t)wm.N * n_groups32 * 4;
         wm.stride_scales = (size_t)wm.N * nb256 * 16;
@@ -675,18 +690,22 @@ WeightMatrix repack_tensor_to_gpu(
         size_t qh_bytes = (size_t)total_rows * n_groups16 * 4; // 1 uint32 per 16 elems
         size_t sc_bytes = (size_t)total_rows * n_groups16;     // 1 int8 scale per 16 elems!
         size_t ds_bytes = (size_t)total_rows * nb256 * 2;      // 1 fp16 super-scale per 256 elems!
-        std::vector<uint8_t>  h_ql(ql_bytes);
-        std::vector<uint32_t> h_qh((size_t)total_rows * n_groups16);
-        std::vector<int8_t>   h_sc(sc_bytes);
-        std::vector<uint16_t> h_ds((size_t)total_rows * nb256);
+        size_t off_qh   = align64(ql_bytes);
+        size_t off_sc   = align64(off_qh + qh_bytes);
+        size_t off_ds   = align64(off_sc + sc_bytes);
+        uint8_t*  stg   = static_cast<uint8_t*>(acquire_repack_staging(off_ds + ds_bytes));
+        uint8_t*  h_ql  = stg;
+        uint32_t* h_qh  = reinterpret_cast<uint32_t*>(stg + off_qh);
+        int8_t*   h_sc  = reinterpret_cast<int8_t*>(stg + off_sc);
+        uint16_t* h_ds  = reinterpret_cast<uint16_t*>(stg + off_ds);
 
         #pragma omp parallel for schedule(static) if(total_rows >= 64)
         for (int64_t r = 0; r < total_rows; ++r) {
             const uint8_t* srow = src.data + r * src_row_bytes;
-            uint8_t*  dql = h_ql.data() + r * (wm.K / 2);
-            uint32_t* dqh = h_qh.data() + r * n_groups16;
-            int8_t*   dsc = h_sc.data() + r * n_groups16;
-            uint16_t* dds = h_ds.data() + r * nb256;
+            uint8_t*  dql = h_ql + r * (wm.K / 2);
+            uint32_t* dqh = h_qh + r * n_groups16;
+            int8_t*   dsc = h_sc + r * n_groups16;
+            uint16_t* dds = h_ds + r * nb256;
             for (int32_t b = 0; b < nb256; ++b) {
                 const uint8_t* blk = srow + b * 210;
                 const uint8_t* ql = blk;
@@ -719,10 +738,10 @@ WeightMatrix repack_tensor_to_gpu(
         wm.qh      = pool.alloc(qh_bytes);
         wm.scales  = pool.alloc(sc_bytes);
         wm.d_super = pool.alloc(ds_bytes);
-        gpu_memcpy_h2d(wm.qs,      h_ql.data(), ql_bytes);
-        gpu_memcpy_h2d(wm.qh,      h_qh.data(), qh_bytes);
-        gpu_memcpy_h2d(wm.scales,  h_sc.data(), sc_bytes);
-        gpu_memcpy_h2d(wm.d_super, h_ds.data(), ds_bytes);
+        gpu_memcpy_h2d(wm.qs,      h_ql, ql_bytes);
+        gpu_memcpy_h2d(wm.qh,      h_qh, qh_bytes);
+        gpu_memcpy_h2d(wm.scales,  h_sc, sc_bytes);
+        gpu_memcpy_h2d(wm.d_super, h_ds, ds_bytes);
         wm.stride_qs      = (size_t)wm.N * (wm.K / 2);
         wm.stride_qh      = (size_t)wm.N * n_groups16 * 4;
         wm.stride_scales  = (size_t)wm.N * n_groups16;
@@ -735,8 +754,10 @@ WeightMatrix repack_tensor_to_gpu(
     if (dst_fmt == WeightFormat::SQ4H_G32) {
         size_t qs_bytes = (size_t)total_rows * (wm.K / 2);
         size_t sc_bytes = (size_t)total_rows * n_groups32 * 2;
-        std::vector<uint8_t>  h_qs(qs_bytes);
-        std::vector<uint16_t> h_sc((size_t)total_rows * n_groups32);
+        size_t off_sc   = align64(qs_bytes);
+        uint8_t*  stg   = static_cast<uint8_t*>(acquire_repack_staging(off_sc + sc_bytes));
+        uint8_t*  h_qs  = stg;
+        uint16_t* h_sc  = reinterpret_cast<uint16_t*>(stg + off_sc);
 
         #pragma omp parallel
         {
@@ -744,8 +765,8 @@ WeightMatrix repack_tensor_to_gpu(
             #pragma omp for schedule(static)
             for (int64_t r = 0; r < total_rows; ++r) {
                 dequant_gguf_row(src.type, src.data + r * src_row_bytes, frow.data(), wm.K);
-                uint8_t*  dqs = h_qs.data() + r * (wm.K / 2);
-                uint16_t* dsc = h_sc.data() + r * n_groups32;
+                uint8_t*  dqs = h_qs + r * (wm.K / 2);
+                uint16_t* dsc = h_sc + r * n_groups32;
                 for (int32_t g = 0; g < n_groups32; ++g) {
                     quantize_sq4h_block32(frow.data() + g * 32, dqs + g * 16, dsc[g]);
                 }
@@ -753,8 +774,8 @@ WeightMatrix repack_tensor_to_gpu(
         }
         wm.qs     = pool.alloc(qs_bytes);
         wm.scales = pool.alloc(sc_bytes);
-        gpu_memcpy_h2d(wm.qs,     h_qs.data(), qs_bytes);
-        gpu_memcpy_h2d(wm.scales, h_sc.data(), sc_bytes);
+        gpu_memcpy_h2d(wm.qs,     h_qs, qs_bytes);
+        gpu_memcpy_h2d(wm.scales, h_sc, sc_bytes);
         wm.stride_qs     = (size_t)wm.N * (wm.K / 2);
         wm.stride_scales = (size_t)wm.N * n_groups32 * 2;
         wm.total_bytes   = qs_bytes + sc_bytes;
@@ -767,14 +788,15 @@ WeightMatrix repack_tensor_to_gpu(
 float* upload_f32_vector(const GgufTensorInfo& src, WeightPool& pool) {
     uint64_t ne = 1;
     for (uint32_t d = 0; d < src.n_dims; ++d) ne *= src.dims[d];
-    std::vector<float> tmp(ne);
+    size_t bytes = (size_t)ne * sizeof(float);
+    float* h_tmp = static_cast<float*>(acquire_repack_staging(bytes));
     uint64_t rows = ne / src.dims[0];
     size_t rbytes = ggml_type_row_bytes(src.type, src.dims[0]);
     for (uint64_t r = 0; r < rows; ++r) {
-        dequant_gguf_row(src.type, src.data + r * rbytes, tmp.data() + r * src.dims[0], (int32_t)src.dims[0]);
+        dequant_gguf_row(src.type, src.data + r * rbytes, h_tmp + r * src.dims[0], (int32_t)src.dims[0]);
     }
-    float* d_ptr = static_cast<float*>(pool.alloc(ne * sizeof(float)));
-    gpu_memcpy_h2d(d_ptr, tmp.data(), ne * sizeof(float));
+    float* d_ptr = static_cast<float*>(pool.alloc(bytes));
+    gpu_memcpy_h2d(d_ptr, h_tmp, bytes);
     return d_ptr;
 }
 

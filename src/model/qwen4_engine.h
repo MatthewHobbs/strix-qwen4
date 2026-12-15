@@ -16,6 +16,8 @@
 
 namespace strix {
 
+struct GdnReplayLayerDesc;
+
 struct LayerWeights {
     bool is_recurrent = true;
     bool has_ple      = false;
@@ -211,10 +213,11 @@ public:
     };
     PplResult eval_perplexity(const std::vector<int32_t>& tokens, int32_t chunk_m = 6);
 
-    // Direct forward pass (useful for testing & benchmarking)
+    // Direct forward pass (raw pointer zero-alloc core + std::vector convenience wrapper)
     // Returns argmax next token ID for the last position (and populates last 4-stream h).
     int32_t forward_backbone(
-        const std::vector<int32_t>& tokens,
+        const int32_t* tokens,
+        int32_t M,
         int32_t start_pos,
         bool commit_immediately,
         bool save_replay_bufs,
@@ -228,7 +231,44 @@ public:
         int32_t* topk_ids_host = nullptr,
         int32_t n_batch_prefix = 0);
 
+    int32_t forward_backbone(
+        const std::vector<int32_t>& tokens,
+        int32_t start_pos,
+        bool commit_immediately,
+        bool save_replay_bufs,
+        bool compute_all_logits,
+        float* h_out_dev,
+        int32_t* argmax_ids_host,
+        bool capture_dflash_taps = false,
+        int32_t topk_k = 0,
+        const SamplingParams* sp = nullptr,
+        float* topk_vals_host = nullptr,
+        int32_t* topk_ids_host = nullptr,
+        int32_t n_batch_prefix = 0)
+    {
+        return forward_backbone(tokens.data(), (int32_t)tokens.size(), start_pos,
+                                commit_immediately, save_replay_bufs, compute_all_logits,
+                                h_out_dev, argmax_ids_host, capture_dflash_taps,
+                                topk_k, sp, topk_vals_host, topk_ids_host, n_batch_prefix);
+    }
+
     // Forward pass of built-in MTP head (blk.40)
+    void forward_mtp(
+        const int32_t* tokens,
+        int32_t M,
+        const float* h_in_dev,
+        int32_t start_pos,
+        bool use_draft_lm_head,
+        float* h_out_dev,
+        int32_t* argmax_ids_host,
+        float* argmax_prob_host = nullptr,
+        int32_t topk_k = 0,
+        const SamplingParams* sp = nullptr,
+        float* topk_vals_host = nullptr,
+        int32_t* topk_ids_host = nullptr,
+        const int32_t* batch_prefix_host = nullptr,
+        int32_t n_batch_prefix = 0);
+
     void forward_mtp(
         const std::vector<int32_t>& tokens,
         const float* h_in_dev,
@@ -242,7 +282,12 @@ public:
         float* topk_vals_host = nullptr,
         int32_t* topk_ids_host = nullptr,
         const int32_t* batch_prefix_host = nullptr,
-        int32_t n_batch_prefix = 0);
+        int32_t n_batch_prefix = 0)
+    {
+        forward_mtp(tokens.data(), (int32_t)tokens.size(), h_in_dev, start_pos, use_draft_lm_head,
+                    h_out_dev, argmax_ids_host, argmax_prob_host, topk_k, sp,
+                    topk_vals_host, topk_ids_host, batch_prefix_host, n_batch_prefix);
+    }
 
     // DFlash2: commit target taps into sliding-window ring KV cache (async on stream_)
     void dflash2_commit_taps(const float* taps_dev, int32_t start_pos, int32_t n_tokens);
@@ -259,8 +304,14 @@ public:
 
 private:
     void allocate_caches_and_scratch();
-    void gather_token_embeddings(const std::vector<int32_t>& tokens, float* dst_host);
-    void gather_ple_engram(const std::vector<int32_t>& tokens, int32_t history_len, float* dst_host);
+    void gather_token_embeddings(const int32_t* tokens, int32_t M, float* dst_host);
+    void gather_token_embeddings(const std::vector<int32_t>& tokens, float* dst_host) {
+        gather_token_embeddings(tokens.data(), (int32_t)tokens.size(), dst_host);
+    }
+    void gather_ple_engram(const int32_t* tokens, int32_t M, int32_t history_len, float* dst_host);
+    void gather_ple_engram(const std::vector<int32_t>& tokens, int32_t history_len, float* dst_host) {
+        gather_ple_engram(tokens.data(), (int32_t)tokens.size(), history_len, dst_host);
+    }
     void run_hc_mix(
         const float* res_hc, const float* w_norm,
         const WeightMatrix& w_down, const WeightMatrix& w_up,
@@ -320,7 +371,11 @@ private:
 
     // Multi-session / multi-branch Hybrid SSM+QSA Radix Prefix Cache (content-addressed KV blocks + 63MB GDN checkpoints!)
     HybridPrefixCache    prefix_cache_;
-    std::vector<GdnLayerPtrs> live_gdn_ptrs() const;
+    const std::vector<GdnLayerPtrs>& live_gdn_ptrs() const { return gdn_ptrs_by_parity_[state_parity_ & 1]; }
+    std::vector<GdnLayerPtrs> gdn_ptrs_by_parity_[2];
+    GdnReplayLayerDesc*       d_gdn_replay_desc_[2] = {nullptr, nullptr};
+    int32_t                   n_gdn_layers_ = 0;
+    std::vector<int32_t>      ple_win_scratch_; // Pre-reserved scratch for M > 14 prefill PLE gather
     void                 save_current_checkpoint(bool is_system_boundary);
 
     int32_t seq_pos_ = 0;
@@ -344,18 +399,16 @@ private:
     ZeroCopyBuffer zc_topk_ids_;     // [max_v * TOPK_MAX_K]
     ZeroCopyBuffer zc_seen_tokens_;  // [vocab_size] uint8 presence mask for generated tokens
     ZeroCopyBuffer zc_batch_toks_;   // [16] int32 speculative batch tokens for exact penalty
-    ZeroCopyBuffer zc_moe_ids_;      // [max_batch * 8]
-    ZeroCopyBuffer zc_moe_weights_;  // [max_batch * 8]
 
-    // Pre-carved scratch pointers (MALL-hot GPU-private buffers!)
+    // Pre-carved lifetime-aliased scratch pointers (MALL-hot GPU-private buffers!)
     float*   buf_res_hc_      = nullptr; // [max_batch * 8192]
-    float*   buf_xn_          = nullptr; // [max_batch * 8192]
-    float*   buf_lo_inject_   = nullptr; // [max_batch * 260]
+    float*   buf_xn_          = nullptr; // [max_batch * 8192] (overlay branch 1: HC mix)
+    float*   buf_lo_inject_   = nullptr; // [max_batch * 260]  (overlay branch 1: HC mix)
     float*   buf_inject_      = nullptr; // [max_batch * 4]
-    float*   buf_gate_hc_     = nullptr; // [max_batch * 8192]
+    float*   buf_gate_hc_     = nullptr; // [max_batch * 8192] (overlay branch 1: HC fallback)
     float*   buf_mixed_       = nullptr; // [max_batch * 2048]
     float*   buf_sub_out_     = nullptr; // [max_batch * 2048]
-    float*   buf_qkvz_        = nullptr; // [max_batch * 12288]
+    float*   buf_qkvz_        = nullptr; // [max_batch * 12288] (overlay branch 3a: GDN)
     float*   buf_ba_          = nullptr; // [max_batch * 64]
     float*   buf_gdn_q_       = nullptr; // [max_batch * 2048]
     float*   buf_gdn_k_       = nullptr; // [max_batch * 2048]
@@ -363,7 +416,8 @@ private:
     float*   buf_gdn_z_       = nullptr; // [max_batch * 4096]
     float*   buf_gdn_beta_    = nullptr; // [max_batch * 32]
     float*   buf_gdn_decay_   = nullptr; // [max_batch * 32]
-    float*   buf_attn_out_    = nullptr; // [max_batch * 4096]
+    float*   buf_attn_out_    = nullptr; // [max_batch * 4096] (overlay branch 3b: GDN)
+    float*   buf_qsa_qgate_   = nullptr; // [max_batch * 8192] (overlay branch 4a: QSA)
     float*   buf_qsa_q_       = nullptr; // [max_batch * 4096]
     float*   buf_qsa_gate_    = nullptr; // [max_batch * 4096]
     float*   buf_qsa_k_       = nullptr; // [max_batch * 512]
@@ -371,16 +425,15 @@ private:
     float*   buf_idx_q_raw_   = nullptr; // [max_batch * 512]
     float*   buf_idx_q_       = nullptr; // [max_batch * 512]
     float*   buf_idx_k_       = nullptr; // [max_batch * 128]
-    float*   buf_idx_scores_  = nullptr; // [max_batch * (max_ctx/4)]
+    float*   buf_idx_scores_  = nullptr; // [min(max_batch, 128) * (max_ctx/4)] (overlay branch 4b1)
     int32_t* buf_idx_sel_     = nullptr; // [max_batch * 512]
     int32_t* buf_idx_nsel_    = nullptr; // [max_batch]
+    float*   buf_qsa_attn_out_= nullptr; // [max_batch * 4096] (overlay branch 4b2)
     int32_t* buf_moe_ids_     = nullptr; // [max_batch * 8]
     float*   buf_moe_weights_ = nullptr; // [max_batch * 8]
     float*   buf_shexp_gate_  = nullptr; // [max_batch]
-    float*   buf_moe_scratch_ = nullptr; // Prefill + decode MoE intermediate scratch
-    int32_t* buf_moe_pidx_    = nullptr; // [max_batch * 8]
-    float*   buf_moe_pw_      = nullptr; // [max_batch * 8]
-    float*   buf_ple_key_     = nullptr; // [max_batch * 8192]
+    float*   buf_moe_scratch_ = nullptr; // Prefill + decode MoE intermediate scratch (overlay branch 5)
+    float*   buf_ple_key_     = nullptr; // [max_batch * 8192] (overlay branch 2: PLE)
     float*   buf_ple_val_     = nullptr; // [max_batch * 2048]
     float*   buf_ple_conv_in_ = nullptr; // [max_batch * 8192]
     float*   buf_logits_      = nullptr; // [max_verify_logits * vocab_size]
@@ -420,7 +473,7 @@ private:
     int32_t  draft_vocab_ctx_cur_   = 0;
     std::vector<uint8_t>  draft_vocab_in_base_;
     std::vector<int32_t>  draft_vocab_ids_;
-    std::unordered_map<int32_t, int32_t> draft_vocab_ctx_map_;
+    std::vector<int16_t>  draft_vocab_ctx_slot_; // Flat O(1) lookup [vocab_size], -1 if absent (0 heap nodes!)
     int32_t* d_draft_vocab_ids_     = nullptr;
 
     // Quantized activation scratch buffers (ActQ8_G32)

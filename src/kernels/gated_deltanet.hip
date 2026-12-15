@@ -69,13 +69,11 @@ __global__ void gdn_conv_silu_parallel_kernel(
     const int32_t t_end    = min(M, t_start + 16);
     if (c >= conv_dim || t_start >= M) return;
 
-    float w0 = conv_w[c * 4 + 0];
-    float w1 = conv_w[c * 4 + 1];
-    float w2 = conv_w[c * 4 + 2];
-    float w3 = conv_w[c * 4 + 3];
+    float4 wv = *reinterpret_cast<const float4*>(conv_w + (size_t)c * 4);
+    float w0 = wv.x, w1 = wv.y, w2 = wv.z, w3 = wv.w;
 
     auto get_raw = [&](int32_t idx) -> float {
-        if (idx < 0) return conv_state_in[c * 3 + (3 + idx)];
+        if (idx < 0) return conv_state_in[(size_t)(3 + idx) * conv_dim + c]; // SoA [3, conv_dim] coalesced!
         return qkvz[(size_t)idx * qkvz_dim + c];
     };
 
@@ -100,9 +98,9 @@ __global__ void gdn_conv_silu_parallel_kernel(
     }
 
     if (conv_state_out && t_end == M) {
-        conv_state_out[c * 3 + 0] = h0;
-        conv_state_out[c * 3 + 1] = h1;
-        conv_state_out[c * 3 + 2] = h2;
+        conv_state_out[(size_t)0 * conv_dim + c] = h0;
+        conv_state_out[(size_t)1 * conv_dim + c] = h1;
+        conv_state_out[(size_t)2 * conv_dim + c] = h2;
     }
 }
 
@@ -113,9 +111,9 @@ __global__ void gdn_copy_conv_tail_kernel(
 {
     const int32_t c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= conv_dim) return;
-    conv_state_out[c * 3 + 0] = qkvz[(size_t)(M - 3) * qkvz_dim + c];
-    conv_state_out[c * 3 + 1] = qkvz[(size_t)(M - 2) * qkvz_dim + c];
-    conv_state_out[c * 3 + 2] = qkvz[(size_t)(M - 1) * qkvz_dim + c];
+    conv_state_out[(size_t)0 * conv_dim + c] = qkvz[(size_t)(M - 3) * qkvz_dim + c];
+    conv_state_out[(size_t)1 * conv_dim + c] = qkvz[(size_t)(M - 2) * qkvz_dim + c];
+    conv_state_out[(size_t)2 * conv_dim + c] = qkvz[(size_t)(M - 1) * qkvz_dim + c];
 }
 
 __global__ void gdn_conv_silu_kernel(
@@ -134,14 +132,12 @@ __global__ void gdn_conv_silu_kernel(
     const int32_t c        = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= conv_dim) return;
 
-    float w0 = conv_w[c * 4 + 0];
-    float w1 = conv_w[c * 4 + 1];
-    float w2 = conv_w[c * 4 + 2];
-    float w3 = conv_w[c * 4 + 3];
+    float4 wv = *reinterpret_cast<const float4*>(conv_w + (size_t)c * 4);
+    float w0 = wv.x, w1 = wv.y, w2 = wv.z, w3 = wv.w;
 
-    float h0 = conv_state_in[c * 3 + 0];
-    float h1 = conv_state_in[c * 3 + 1];
-    float h2 = conv_state_in[c * 3 + 2];
+    float h0 = conv_state_in[(size_t)0 * conv_dim + c];
+    float h1 = conv_state_in[(size_t)1 * conv_dim + c];
+    float h2 = conv_state_in[(size_t)2 * conv_dim + c];
 
     for (int32_t t = 0; t < M; ++t) {
         float x = qkvz[(size_t)t * qkvz_dim + c];
@@ -159,9 +155,9 @@ __global__ void gdn_conv_silu_kernel(
         h0 = h1; h1 = h2; h2 = x;
     }
 
-    conv_state_out[c * 3 + 0] = h0;
-    conv_state_out[c * 3 + 1] = h1;
-    conv_state_out[c * 3 + 2] = h2;
+    conv_state_out[(size_t)0 * conv_dim + c] = h0;
+    conv_state_out[(size_t)1 * conv_dim + c] = h1;
+    conv_state_out[(size_t)2 * conv_dim + c] = h2;
 }
 
 // ============================================================================
@@ -233,13 +229,11 @@ __global__ void gdn_pre_conv_norm_fused_kernel(
     const int32_t qkvz_dim = conv_dim + val_dim;
 
     const int32_t c = b * 128 + d;
-    float w0 = conv_w[c * 4 + 0];
-    float w1 = conv_w[c * 4 + 1];
-    float w2 = conv_w[c * 4 + 2];
-    float w3 = conv_w[c * 4 + 3];
-    float h0 = conv_state_in[c * 3 + 0];
-    float h1 = conv_state_in[c * 3 + 1];
-    float h2 = conv_state_in[c * 3 + 2];
+    float4 wv = *reinterpret_cast<const float4*>(conv_w + (size_t)c * 4);
+    float w0 = wv.x, w1 = wv.y, w2 = wv.z, w3 = wv.w;
+    float h0 = conv_state_in[(size_t)0 * conv_dim + c];
+    float h1 = conv_state_in[(size_t)1 * conv_dim + c];
+    float h2 = conv_state_in[(size_t)2 * conv_dim + c];
 
     __shared__ float sw[4];
 
@@ -283,9 +277,9 @@ __global__ void gdn_pre_conv_norm_fused_kernel(
         }
     }
 
-    conv_state_out[c * 3 + 0] = h0;
-    conv_state_out[c * 3 + 1] = h1;
-    conv_state_out[c * 3 + 2] = h2;
+    conv_state_out[(size_t)0 * conv_dim + c] = h0;
+    conv_state_out[(size_t)1 * conv_dim + c] = h1;
+    conv_state_out[(size_t)2 * conv_dim + c] = h2;
 }
 
 void launch_gdn_pre_conv_norm(
@@ -378,7 +372,10 @@ __global__ void gdn_recurrence_w32_kernel(
 
         float kv_half = 0.0f;
         #pragma unroll
-        for (int i = 0; i < 64; ++i) kv_half = fmaf(s[i], k_ptr[i], kv_half);
+        for (int i = 0; i < 64; ++i) {
+            kv_half = fmaf(s[i], k_ptr[i], kv_half);
+            if ((i & 7) == 7) asm volatile("" : "+v"(kv_half) :: "memory");
+        }
         float kv_mem = (kv_half + __shfl_xor(kv_half, 16, 32)) * decay_t;
         float delta  = (v_t - kv_mem) * beta_t;
 
@@ -388,6 +385,7 @@ __global__ void gdn_recurrence_w32_kernel(
             float s_new = fmaf(s[i], decay_t, k_ptr[i] * delta);
             s[i] = s_new;
             out_half = fmaf(s_new, q_ptr[i], out_half);
+            if ((i & 7) == 7) asm volatile("" : "+v"(out_half) :: "memory");
         }
         float out_v = out_half + __shfl_xor(out_half, 16, 32);
         if (k_half == 0) {
@@ -415,7 +413,23 @@ struct GdnWyScratch {
     float*    cdecay  = nullptr; // [MAX_CHUNKS, 32]
 };
 
+static GdnWyScratch g_prealloc_wy_sc{};
+
+void gdn_set_wy_workspace(const PreallocGdnWyWs* ws) {
+    if (ws && ws->W) {
+        g_prealloc_wy_sc.W       = reinterpret_cast<_Float16*>(ws->W);
+        g_prealloc_wy_sc.U0      = reinterpret_cast<_Float16*>(ws->U0);
+        g_prealloc_wy_sc.Qs      = reinterpret_cast<_Float16*>(ws->Qs);
+        g_prealloc_wy_sc.Kt      = reinterpret_cast<_Float16*>(ws->Kt);
+        g_prealloc_wy_sc.Mcausal = reinterpret_cast<_Float16*>(ws->Mcausal);
+        g_prealloc_wy_sc.cdecay  = ws->cdecay;
+    } else {
+        g_prealloc_wy_sc = {};
+    }
+}
+
 static GdnWyScratch& get_gdn_wy_scratch() {
+    if (g_prealloc_wy_sc.W) return g_prealloc_wy_sc;
     static GdnWyScratch sc;
     if (!sc.W) {
         constexpr size_t mat_elems = (size_t)GdnWyScratch::MAX_CHUNKS * 32 * 32 * 128;
@@ -952,7 +966,7 @@ void launch_gdn_recurrence_fused(
 // ============================================================================
 // 3. Fast State-Only Replay Kernel (for MTP partial accept a < K+1!)
 // ============================================================================
-__launch_bounds__(32, 8)
+__launch_bounds__(32, 10)
 __global__ void gdn_state_replay_kernel(
     const float* __restrict__ k,
     const float* __restrict__ v,
@@ -968,29 +982,46 @@ __global__ void gdn_state_replay_kernel(
     const int32_t v_local = lane & 15;
     const int32_t k_half  = lane >> 4;
     const int32_t v_col   = v_tile * 16 + v_local;
-    const int32_t k_off   = k_half * 64;
+    const int32_t k_off4  = k_half * 16;
 
     const size_t tile_base = (((size_t)vh * 8 + v_tile) * 2 + k_half) * (64 * 16);
     float* s_ptr = state + tile_base + v_local;
+
+    __shared__ float4 s_k4[32];
 
     float s[64];
     #pragma unroll
     for (int i = 0; i < 64; ++i) s[i] = s_ptr[i * 16];
 
     for (int32_t t = 0; t < n_accept; ++t) {
-        const float* k_ptr = k + ((size_t)t * n_k_heads + kh) * 128 + k_off;
+        s_k4[lane] = reinterpret_cast<const float4*>(k + ((size_t)t * n_k_heads + kh) * 128)[lane];
+        __syncthreads();
         const float beta_t  = beta [(size_t)t * n_v_heads + vh];
         const float decay_t = decay[(size_t)t * n_v_heads + vh];
         const float v_t     = v[((size_t)t * n_v_heads + vh) * 128 + v_col];
 
         float kv_half = 0.0f;
         #pragma unroll
-        for (int i = 0; i < 64; ++i) kv_half = fmaf(s[i], k_ptr[i], kv_half);
+        for (int b = 0; b < 16; ++b) {
+            float4 kv = s_k4[k_off4 + b];
+            kv_half = fmaf(s[b * 4 + 0], kv.x, kv_half);
+            kv_half = fmaf(s[b * 4 + 1], kv.y, kv_half);
+            kv_half = fmaf(s[b * 4 + 2], kv.z, kv_half);
+            kv_half = fmaf(s[b * 4 + 3], kv.w, kv_half);
+            if ((b & 1) == 1) asm volatile("" : "+v"(kv_half) :: "memory");
+        }
         float kv_mem = (kv_half + __shfl_xor(kv_half, 16, 32)) * decay_t;
         float delta  = (v_t - kv_mem) * beta_t;
 
         #pragma unroll
-        for (int i = 0; i < 64; ++i) s[i] = fmaf(s[i], decay_t, k_ptr[i] * delta);
+        for (int b = 0; b < 16; ++b) {
+            float4 kv = s_k4[k_off4 + b];
+            s[b * 4 + 0] = fmaf(s[b * 4 + 0], decay_t, kv.x * delta);
+            s[b * 4 + 1] = fmaf(s[b * 4 + 1], decay_t, kv.y * delta);
+            s[b * 4 + 2] = fmaf(s[b * 4 + 2], decay_t, kv.z * delta);
+            s[b * 4 + 3] = fmaf(s[b * 4 + 3], decay_t, kv.w * delta);
+            if ((b & 1) == 1) asm volatile("" : "+v"(s[b * 4 + 3]) :: "memory");
+        }
     }
 
     #pragma unroll
@@ -1009,12 +1040,84 @@ void launch_gdn_state_replay(
 }
 
 // ============================================================================
-// 4. Fast Conv1D History Rewind for MTP Partial Accept
+// 4. Fast In-Place Coalesced SoA Conv1D History Rewind + Batched 30-Layer Commit!
+//    - Eliminates 31 D2D hipMemcpyAsync calls AND collapses 60 kernel launches -> 2!
 // ============================================================================
+__launch_bounds__(32, 10)
+__global__ void gdn_state_replay_batched_kernel(
+    const GdnReplayLayerDesc* __restrict__ descs,
+    int32_t n_accept, int32_t n_k_heads, int32_t n_v_heads)
+{
+    const GdnReplayLayerDesc d = descs[blockIdx.z];
+    const int32_t vh      = blockIdx.x;
+    const int32_t v_tile  = blockIdx.y;
+    const int32_t kh      = vh % n_k_heads;
+    const int32_t lane    = threadIdx.x;
+    const int32_t v_local = lane & 15;
+    const int32_t k_half  = lane >> 4;
+    const int32_t v_col   = v_tile * 16 + v_local;
+    const int32_t k_off4  = k_half * 16;
+
+    const size_t tile_base = (((size_t)vh * 8 + v_tile) * 2 + k_half) * (64 * 16);
+    float* s_ptr = d.gdn_state + tile_base + v_local;
+
+    __shared__ float4 s_k4[32];
+
+    float s[64];
+    #pragma unroll
+    for (int i = 0; i < 64; ++i) s[i] = s_ptr[i * 16];
+
+    for (int32_t t = 0; t < n_accept; ++t) {
+        s_k4[lane] = reinterpret_cast<const float4*>(d.replay_k + ((size_t)t * n_k_heads + kh) * 128)[lane];
+        __syncthreads();
+        const float beta_t  = d.replay_beta [(size_t)t * n_v_heads + vh];
+        const float decay_t = d.replay_decay[(size_t)t * n_v_heads + vh];
+        const float v_t     = d.replay_v[((size_t)t * n_v_heads + vh) * 128 + v_col];
+
+        float kv_half = 0.0f;
+        #pragma unroll
+        for (int b = 0; b < 16; ++b) {
+            float4 kv = s_k4[k_off4 + b];
+            kv_half = fmaf(s[b * 4 + 0], kv.x, kv_half);
+            kv_half = fmaf(s[b * 4 + 1], kv.y, kv_half);
+            kv_half = fmaf(s[b * 4 + 2], kv.z, kv_half);
+            kv_half = fmaf(s[b * 4 + 3], kv.w, kv_half);
+            if ((b & 1) == 1) asm volatile("" : "+v"(kv_half) :: "memory");
+        }
+        float kv_mem = (kv_half + __shfl_xor(kv_half, 16, 32)) * decay_t;
+        float delta  = (v_t - kv_mem) * beta_t;
+
+        #pragma unroll
+        for (int b = 0; b < 16; ++b) {
+            float4 kv = s_k4[k_off4 + b];
+            s[b * 4 + 0] = fmaf(s[b * 4 + 0], decay_t, kv.x * delta);
+            s[b * 4 + 1] = fmaf(s[b * 4 + 1], decay_t, kv.y * delta);
+            s[b * 4 + 2] = fmaf(s[b * 4 + 2], decay_t, kv.z * delta);
+            s[b * 4 + 3] = fmaf(s[b * 4 + 3], decay_t, kv.w * delta);
+            if ((b & 1) == 1) asm volatile("" : "+v"(s[b * 4 + 3]) :: "memory");
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 64; ++i) s_ptr[i * 16] = s[i];
+}
+
+void launch_gdn_state_replay_batched(
+    const GdnReplayLayerDesc* descs_dev, int32_t n_layers,
+    int32_t n_accept, int32_t n_k_heads, int32_t n_v_heads, int32_t head_dim,
+    hipStream_t stream)
+{
+    (void)head_dim;
+    if (n_accept <= 0 || n_layers <= 0) return;
+    hipLaunchKernelGGL(
+        gdn_state_replay_batched_kernel, dim3(n_v_heads, 8, n_layers), dim3(32), 0, stream,
+        descs_dev, n_accept, n_k_heads, n_v_heads);
+}
+
 __global__ void conv_state_rewind_kernel(
     const float* __restrict__ batch_in,
-    const float* prev_state,
-    float*       new_state,
+    const float* prev_state, // SoA [hist_len, channels]; may alias new_state (in-place!)
+    float*       new_state,  // SoA [hist_len, channels]
     int32_t n_accept, int32_t channels, int32_t qkvz_stride, int32_t hist_len)
 {
     int32_t c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1022,11 +1125,11 @@ __global__ void conv_state_rewind_kernel(
     float tmp[16];
     for (int32_t s = 0; s < hist_len; ++s) {
         int32_t t = n_accept - hist_len + s;
-        if (t < 0) tmp[s] = prev_state[c * hist_len + (hist_len + t)];
+        if (t < 0) tmp[s] = prev_state[(size_t)(hist_len + t) * channels + c];
         else       tmp[s] = batch_in[(size_t)t * qkvz_stride + c];
     }
     for (int32_t s = 0; s < hist_len; ++s) {
-        new_state[c * hist_len + s] = tmp[s];
+        new_state[(size_t)s * channels + c] = tmp[s];
     }
 }
 
@@ -1038,6 +1141,36 @@ void launch_conv_state_rewind(
     hipLaunchKernelGGL(
         conv_state_rewind_kernel, dim3((channels + 255) / 256), dim3(256), 0, stream,
         qkvz_batch, prev_conv_state, new_conv_state, n_accept, channels, qkvz_stride, hist_len);
+}
+
+__global__ void conv_state_rewind_batched_kernel(
+    const GdnReplayLayerDesc* __restrict__ descs,
+    int32_t n_accept, int32_t channels, int32_t qkvz_stride, int32_t hist_len)
+{
+    const int32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    const GdnReplayLayerDesc d = descs[blockIdx.y];
+    float* state = d.conv_state; // SoA [hist_len, channels], updated 100% in-place!
+    float tmp[4];
+    for (int32_t s = 0; s < hist_len; ++s) {
+        int32_t t = n_accept - hist_len + s;
+        if (t < 0) tmp[s] = state[(size_t)(hist_len + t) * channels + c];
+        else       tmp[s] = d.replay_qkvz[(size_t)t * qkvz_stride + c];
+    }
+    for (int32_t s = 0; s < hist_len; ++s) {
+        state[(size_t)s * channels + c] = tmp[s];
+    }
+}
+
+void launch_conv_state_rewind_batched(
+    const GdnReplayLayerDesc* descs_dev, int32_t n_layers,
+    int32_t n_accept, int32_t channels, int32_t qkvz_stride, int32_t hist_len,
+    hipStream_t stream)
+{
+    if (n_accept <= 0 || n_layers <= 0) return;
+    hipLaunchKernelGGL(
+        conv_state_rewind_batched_kernel, dim3((channels + 255) / 256, n_layers), dim3(256), 0, stream,
+        descs_dev, n_accept, channels, qkvz_stride, hist_len);
 }
 
 } // namespace strix

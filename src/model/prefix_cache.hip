@@ -251,8 +251,102 @@ void HybridPrefixCache::init(
 
 void HybridPrefixCache::clear() {
     checkpoints_.clear();
+    cp_by_hash_.clear();
     kv_blocks_.clear();
-    used_bytes_ = 0;
+    free_rec_bufs_.clear();
+    free_kv_blks_.clear();
+    free_tail_bufs_.clear();
+    used_bytes_   = 0;
+    pooled_bytes_ = 0;
+}
+
+void HybridPrefixCache::index_checkpoint(Checkpoint* cp) {
+    cp_by_hash_[cp->hash.h1].push_back(cp);
+}
+
+void HybridPrefixCache::unindex_checkpoint(Checkpoint* cp) {
+    auto it = cp_by_hash_.find(cp->hash.h1);
+    if (it == cp_by_hash_.end()) return;
+    auto& vec = it->second;
+    for (size_t i = 0; i < vec.size(); ++i) {
+        if (vec[i] == cp) {
+            vec[i] = vec.back();
+            vec.pop_back();
+            break;
+        }
+    }
+    if (vec.empty()) cp_by_hash_.erase(it);
+}
+
+bool HybridPrefixCache::acquire_rec_buf(PinnedBuf& dst, size_t n_bytes) {
+    const size_t req = pc_align16(n_bytes);
+    if (!free_rec_bufs_.empty() && free_rec_bufs_.back().bytes == req) {
+        dst = std::move(free_rec_bufs_.back());
+        free_rec_bufs_.pop_back();
+        pooled_bytes_ -= dst.bytes;
+        return true;
+    }
+    return dst.alloc(n_bytes);
+}
+
+bool HybridPrefixCache::acquire_kv_blk_buf(PinnedBuf& dst, size_t n_bytes) {
+    const size_t req = pc_align16(n_bytes);
+    if (!free_kv_blks_.empty() && free_kv_blks_.back().bytes == req) {
+        dst = std::move(free_kv_blks_.back());
+        free_kv_blks_.pop_back();
+        pooled_bytes_ -= dst.bytes;
+        return true;
+    }
+    return dst.alloc(n_bytes);
+}
+
+bool HybridPrefixCache::acquire_tail_buf(PinnedBuf& dst, size_t n_bytes) {
+    if (n_bytes == 0) return dst.alloc(0);
+    const size_t req = pc_align16(n_bytes);
+    // Reuse a pooled pinned tail buffer if it fits tightly (<= 2x req or <= +512 KB) to avoid KFD churn!
+    size_t best_idx = free_tail_bufs_.size();
+    size_t best_sz  = (size_t)-1;
+    for (size_t i = 0; i < free_tail_bufs_.size(); ++i) {
+        size_t sz = free_tail_bufs_[i].bytes;
+        if (sz >= req && sz <= req + std::max(req, (size_t)(512ULL << 10)) && sz < best_sz) {
+            best_sz = sz;
+            best_idx = i;
+        }
+    }
+    if (best_idx < free_tail_bufs_.size()) {
+        dst = std::move(free_tail_bufs_[best_idx]);
+        free_tail_bufs_[best_idx] = std::move(free_tail_bufs_.back());
+        free_tail_bufs_.pop_back();
+        pooled_bytes_ -= dst.bytes;
+        return true;
+    }
+    return dst.alloc(n_bytes);
+}
+
+void HybridPrefixCache::trim_free_pools() {
+    // Release excess pooled buffers back to OS when total pinned footprint exceeds budget
+    // (or cap idle pool to at most 2 rec bufs, 8 kv blocks, 4 tails so memory stays tightly bounded).
+    auto pop_tail = [&]() {
+        pooled_bytes_ -= free_tail_bufs_.back().bytes;
+        free_tail_bufs_.pop_back();
+    };
+    auto pop_kv = [&]() {
+        pooled_bytes_ -= free_kv_blks_.back().bytes;
+        free_kv_blks_.pop_back();
+    };
+    auto pop_rec = [&]() {
+        pooled_bytes_ -= free_rec_bufs_.back().bytes;
+        free_rec_bufs_.pop_back();
+    };
+    while (free_tail_bufs_.size() > 4) pop_tail();
+    while (free_kv_blks_.size() > 8)   pop_kv();
+    while (free_rec_bufs_.size() > 2)  pop_rec();
+    while (used_bytes_ + pooled_bytes_ > budget_bytes_) {
+        if (!free_tail_bufs_.empty())     pop_tail();
+        else if (!free_kv_blks_.empty())  pop_kv();
+        else if (!free_rec_bufs_.empty()) pop_rec();
+        else break;
+    }
 }
 
 size_t HybridPrefixCache::kv_block_bytes() const {
@@ -276,7 +370,8 @@ size_t HybridPrefixCache::rec_state_bytes() const {
     return gdn_layers_.size() * gdn_layer_b + (size_t)hc_dim_ * 9 * sizeof(float) + (size_t)hc_dim_ * sizeof(float);
 }
 
-void HybridPrefixCache::release_checkpoint_blocks(const Checkpoint& cp) {
+void HybridPrefixCache::release_checkpoint_blocks(Checkpoint& cp) {
+    unindex_checkpoint(&cp);
     for (const auto& k : cp.kv_block_keys) {
         auto it = kv_blocks_.find(k);
         if (it != kv_blocks_.end()) {
@@ -284,11 +379,23 @@ void HybridPrefixCache::release_checkpoint_blocks(const Checkpoint& cp) {
                 it->second->ref_count--;
             } else {
                 used_bytes_ -= it->second->buf.bytes;
+                if (it->second->buf.pinned && it->second->buf.bytes > 0) {
+                    pooled_bytes_ += it->second->buf.bytes;
+                    free_kv_blks_.push_back(std::move(it->second->buf));
+                }
                 kv_blocks_.erase(it);
             }
         }
     }
     used_bytes_ -= (cp.tail_kv.bytes + cp.rec_state.bytes);
+    if (cp.rec_state.pinned && cp.rec_state.bytes > 0) {
+        pooled_bytes_ += cp.rec_state.bytes;
+        free_rec_bufs_.push_back(std::move(cp.rec_state));
+    }
+    if (cp.tail_kv.pinned && cp.tail_kv.bytes > 0) {
+        pooled_bytes_ += cp.tail_kv.bytes;
+        free_tail_bufs_.push_back(std::move(cp.tail_kv));
+    }
 }
 
 void HybridPrefixCache::evict_to_fit(size_t incoming_bytes) {
@@ -307,7 +414,8 @@ void HybridPrefixCache::evict_to_fit(size_t incoming_bytes) {
             }
         }
         release_checkpoint_blocks(*checkpoints_[victim]);
-        checkpoints_.erase(checkpoints_.begin() + (ptrdiff_t)victim);
+        checkpoints_[victim] = std::move(checkpoints_.back());
+        checkpoints_.pop_back();
         total_evictions_++;
     }
 }
@@ -316,7 +424,9 @@ bool HybridPrefixCache::has_checkpoint(const std::vector<int32_t>& tokens) const
     if (!enabled() || tokens.empty()) return false;
     PrefixHash h;
     for (int32_t t : tokens) h.advance(t);
-    for (const auto& cp : checkpoints_) {
+    auto it = cp_by_hash_.find(h.h1);
+    if (it == cp_by_hash_.end()) return false;
+    for (const Checkpoint* cp : it->second) {
         if (cp->tokens.size() == tokens.size() && cp->hash == h && cp->tokens == tokens) {
             return true;
         }
@@ -338,24 +448,26 @@ void HybridPrefixCache::save_checkpoint(
     // n_full = (L - 1) / 256 so every shared block b covers [b*256 .. (b+1)*256 - 1] AND hashes token[(b+1)*256],
     // guaranteeing 100% bit-exactness for BOTH backbone QSA (10L) AND MTP QSA (blk.40)!
     const int32_t n_full = (L - 1) / KV_BLOCK_TOKENS;
-    std::vector<BlockKey> blk_keys;
-    blk_keys.reserve((size_t)n_full);
+    tmp_blk_keys_.clear();
+    tmp_blk_keys_.reserve((size_t)n_full);
 
     PrefixHash h;
     for (int32_t i = 0; i < L; ++i) {
         h.advance(tokens[i]);
         // At index i = (b+1)*256, we have just hashed tokens[0 .. (b+1)*256] (including MTP's boundary token!)
         if (i > 0 && (i % KV_BLOCK_TOKENS) == 0) {
-            blk_keys.push_back(BlockKey{h.h1, h.h2, i});
+            tmp_blk_keys_.push_back(BlockKey{h.h1, h.h2, i});
         }
     }
 
-    // Deduplicate: if exact checkpoint already exists, just bump LRU / system flag!
-    for (auto& existing : checkpoints_) {
-        if ((int32_t)existing->tokens.size() == L && existing->hash == h && existing->tokens == tokens) {
-            existing->last_used = ++use_clock_;
-            if (is_system_boundary) existing->is_system = true;
-            return;
+    // O(1) hash deduplication: if exact checkpoint already exists, just bump LRU / system flag!
+    if (auto it = cp_by_hash_.find(h.h1); it != cp_by_hash_.end()) {
+        for (Checkpoint* existing : it->second) {
+            if ((int32_t)existing->tokens.size() == L && existing->hash == h && existing->tokens == tokens) {
+                existing->last_used = ++use_clock_;
+                if (is_system_boundary) existing->is_system = true;
+                return;
+            }
         }
     }
 
@@ -367,7 +479,7 @@ void HybridPrefixCache::save_checkpoint(
     const size_t rec_sz  = rec_state_bytes();
 
     size_t new_blks = 0;
-    for (const auto& k : blk_keys) {
+    for (const auto& k : tmp_blk_keys_) {
         if (kv_blocks_.find(k) == kv_blocks_.end()) new_blks++;
     }
     size_t needed_bytes = new_blks * blk_sz + tail_sz + rec_sz;
@@ -378,37 +490,42 @@ void HybridPrefixCache::save_checkpoint(
     auto cp = std::make_unique<Checkpoint>();
     cp->tokens        = tokens;
     cp->hash          = h;
-    cp->kv_block_keys = blk_keys;
+    cp->kv_block_keys = tmp_blk_keys_;
     cp->tail_start    = tail_start;
     cp->tail_len      = tail_len;
     cp->last_used     = ++use_clock_;
     cp->is_system     = is_system_boundary;
 
-    if (!cp->rec_state.alloc(rec_sz) || !cp->tail_kv.alloc(tail_sz)) {
-        fprintf(stderr, "[strix-cache] Warning: pinned alloc failed for checkpoint (%zu MB)\n",
-                (rec_sz + tail_sz) >> 20);
-        return;
+    if (!acquire_rec_buf(cp->rec_state, rec_sz) || !acquire_tail_buf(cp->tail_kv, tail_sz)) {
+        // Free pooled buffers and retry once in case OS pinned memory was tight
+        trim_free_pools();
+        if ((!cp->rec_state.host_ptr && !cp->rec_state.alloc(rec_sz))
+            || (tail_sz > 0 && !cp->tail_kv.host_ptr && !cp->tail_kv.alloc(tail_sz))) {
+            fprintf(stderr, "[strix-cache] Warning: pinned alloc failed for checkpoint (%zu MB)\n",
+                    (rec_sz + tail_sz) >> 20);
+            return;
+        }
     }
 
-    // Allocate ONLY the newly-seen shared KV blocks & collect list for single-launch GPU copy!
-    std::vector<uint8_t*> new_blk_dev_ptrs;
-    std::vector<int32_t>  new_blk_indices;
-    new_blk_dev_ptrs.reserve(new_blks);
-    new_blk_indices.reserve(new_blks);
+    // Allocate ONLY the newly-seen shared KV blocks (recycling evicted pinned bufs!) & collect for 1-launch GPU copy
+    tmp_dev_ptrs_.clear();
+    tmp_blk_ids_.clear();
+    tmp_dev_ptrs_.reserve(new_blks);
+    tmp_blk_ids_.reserve(new_blks);
 
     bool alloc_ok = true;
     for (int32_t b = 0; b < n_full; ++b) {
-        const auto& key = blk_keys[b];
+        const auto& key = tmp_blk_keys_[b];
         auto it = kv_blocks_.find(key);
         if (it != kv_blocks_.end()) {
             it->second->ref_count++;
         } else {
             auto blk = std::make_unique<KvBlock>();
-            if (!blk->buf.alloc(blk_sz)) {
+            if (!acquire_kv_blk_buf(blk->buf, blk_sz)) {
                 alloc_ok = false;
                 // Undo refcounts already incremented for 0..b-1
                 for (int32_t j = 0; j < b; ++j) {
-                    auto jit = kv_blocks_.find(blk_keys[j]);
+                    auto jit = kv_blocks_.find(tmp_blk_keys_[j]);
                     if (jit != kv_blocks_.end()) {
                         if (jit->second->ref_count > 1) jit->second->ref_count--;
                         else { used_bytes_ -= jit->second->buf.bytes; kv_blocks_.erase(jit); }
@@ -418,14 +535,15 @@ void HybridPrefixCache::save_checkpoint(
             }
             blk->ref_count = 1;
             used_bytes_ += blk->buf.bytes;
-            new_blk_dev_ptrs.push_back(static_cast<uint8_t*>(blk->buf.dev_ptr));
-            new_blk_indices.push_back(b);
+            tmp_dev_ptrs_.push_back(static_cast<uint8_t*>(blk->buf.dev_ptr));
+            tmp_blk_ids_.push_back(b);
             kv_blocks_.emplace(key, std::move(blk));
         }
     }
-    if (!alloc_ok) return;
+    if (!alloc_ok) { trim_free_pools(); return; }
 
     used_bytes_ += cp->rec_state.bytes + cp->tail_kv.bytes;
+    trim_free_pools();
 
     // 1. Copy current live GDN/PLE recurrent pointers table & launch 1-shot recurrent save kernel
     std::memcpy(zc_gdn_ptrs_.host_ptr, cur_gdn_ptrs.data(), cur_gdn_ptrs.size() * sizeof(GdnLayerPtrs));
@@ -441,10 +559,10 @@ void HybridPrefixCache::save_checkpoint(
         hc_dim_ * 9, hc_dim_);
 
     // 2. Copy ONLY newly created 256-token KV blocks in batches up to max_blk_op_
-    for (size_t off = 0; off < new_blk_indices.size(); off += (size_t)max_blk_op_) {
-        int32_t cnt = (int32_t)std::min((size_t)max_blk_op_, new_blk_indices.size() - off);
-        std::memcpy(zc_blk_ptrs_.host_ptr, new_blk_dev_ptrs.data() + off, (size_t)cnt * sizeof(uint8_t*));
-        std::memcpy(zc_blk_ids_.host_ptr,  new_blk_indices.data()  + off, (size_t)cnt * sizeof(int32_t));
+    for (size_t off = 0; off < tmp_blk_ids_.size(); off += (size_t)max_blk_op_) {
+        int32_t cnt = (int32_t)std::min((size_t)max_blk_op_, tmp_blk_ids_.size() - off);
+        std::memcpy(zc_blk_ptrs_.host_ptr, tmp_dev_ptrs_.data() + off, (size_t)cnt * sizeof(uint8_t*));
+        std::memcpy(zc_blk_ids_.host_ptr,  tmp_blk_ids_.data()  + off, (size_t)cnt * sizeof(int32_t));
         hipLaunchKernelGGL(
             transfer_kv_blocks_kernel<true>,
             dim3(n_qsa, cnt), dim3(256), 0, stream,
@@ -452,7 +570,7 @@ void HybridPrefixCache::save_checkpoint(
             static_cast<uint8_t* const*>(zc_blk_ptrs_.dev_ptr),
             static_cast<const int32_t*>(zc_blk_ids_.dev_ptr),
             n_qsa, cnt, kv_dim_, idx_dim_, idx_compress_);
-        if (off + (size_t)cnt < new_blk_indices.size()) {
+        if (off + (size_t)cnt < tmp_blk_ids_.size()) {
             HIP_CHECK(hipStreamSynchronize(stream));
         }
     }
@@ -466,6 +584,7 @@ void HybridPrefixCache::save_checkpoint(
         n_qsa, tail_start, tail_len, kv_dim_, idx_dim_, idx_compress_);
 
     HIP_CHECK(hipStreamSynchronize(stream));
+    index_checkpoint(cp.get());
     checkpoints_.push_back(std::move(cp));
 }
 
@@ -504,17 +623,17 @@ int32_t HybridPrefixCache::match_and_restore(
         return 0;
     }
 
-    std::vector<PrefixHash> ph((size_t)max_cp_len + 1);
+    tmp_ph_.resize((size_t)max_cp_len + 1);
     PrefixHash cur;
     for (int32_t i = 0; i < max_cp_len; ++i) {
         cur.advance(prompt_ids[i]);
-        ph[(size_t)i + 1] = cur;
+        tmp_ph_[(size_t)i + 1] = cur;
     }
 
     for (auto& cp : checkpoints_) {
         int32_t cl = (int32_t)cp->tokens.size();
         if (cl <= best_len || cl >= L) continue;
-        if (cp->hash == ph[(size_t)cl]
+        if (cp->hash == tmp_ph_[(size_t)cl]
             && std::memcmp(cp->tokens.data(), prompt_ids.data(), (size_t)cl * sizeof(int32_t)) == 0)
         {
             best     = cp.get();
@@ -561,10 +680,10 @@ int32_t HybridPrefixCache::match_and_restore(
     const int32_t first_missing_blk = safe_for_blk / KV_BLOCK_TOKENS;
 
     if (first_missing_blk < n_full) {
-        std::vector<uint8_t*> dev_ptrs;
-        std::vector<int32_t>  blk_ids;
-        dev_ptrs.reserve((size_t)(n_full - first_missing_blk));
-        blk_ids.reserve((size_t)(n_full - first_missing_blk));
+        tmp_dev_ptrs_.clear();
+        tmp_blk_ids_.clear();
+        tmp_dev_ptrs_.reserve((size_t)(n_full - first_missing_blk));
+        tmp_blk_ids_.reserve((size_t)(n_full - first_missing_blk));
         for (int32_t b = first_missing_blk; b < n_full; ++b) {
             auto it = kv_blocks_.find(best->kv_block_keys[b]);
             if (it == kv_blocks_.end()) {
@@ -572,14 +691,14 @@ int32_t HybridPrefixCache::match_and_restore(
                 total_misses_++;
                 return 0;
             }
-            dev_ptrs.push_back(static_cast<uint8_t*>(it->second->buf.dev_ptr));
-            blk_ids.push_back(b);
+            tmp_dev_ptrs_.push_back(static_cast<uint8_t*>(it->second->buf.dev_ptr));
+            tmp_blk_ids_.push_back(b);
             kv_copied += it->second->buf.bytes;
         }
-        for (size_t off = 0; off < blk_ids.size(); off += (size_t)max_blk_op_) {
-            int32_t cnt = (int32_t)std::min((size_t)max_blk_op_, blk_ids.size() - off);
-            std::memcpy(zc_blk_ptrs_.host_ptr, dev_ptrs.data() + off, (size_t)cnt * sizeof(uint8_t*));
-            std::memcpy(zc_blk_ids_.host_ptr,  blk_ids.data()  + off, (size_t)cnt * sizeof(int32_t));
+        for (size_t off = 0; off < tmp_blk_ids_.size(); off += (size_t)max_blk_op_) {
+            int32_t cnt = (int32_t)std::min((size_t)max_blk_op_, tmp_blk_ids_.size() - off);
+            std::memcpy(zc_blk_ptrs_.host_ptr, tmp_dev_ptrs_.data() + off, (size_t)cnt * sizeof(uint8_t*));
+            std::memcpy(zc_blk_ids_.host_ptr,  tmp_blk_ids_.data()  + off, (size_t)cnt * sizeof(int32_t));
             hipLaunchKernelGGL(
                 transfer_kv_blocks_kernel<false>,
                 dim3(n_qsa, cnt), dim3(256), 0, stream,
@@ -587,7 +706,7 @@ int32_t HybridPrefixCache::match_and_restore(
                 static_cast<uint8_t* const*>(zc_blk_ptrs_.dev_ptr),
                 static_cast<const int32_t*>(zc_blk_ids_.dev_ptr),
                 n_qsa, cnt, kv_dim_, idx_dim_, idx_compress_);
-            if (off + (size_t)cnt < blk_ids.size()) {
+            if (off + (size_t)cnt < tmp_blk_ids_.size()) {
                 HIP_CHECK(hipStreamSynchronize(stream));
             }
         }

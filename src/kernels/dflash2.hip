@@ -338,7 +338,20 @@ struct DFlash2AttnWs {
     static constexpr int MAX_SPLITS = 20;
 };
 
+static DFlash2AttnWs g_prealloc_df2_ws{};
+
+void dflash2_set_attn_workspace(const PreallocDFlash2AttnWs* ws) {
+    if (ws && ws->part_o) {
+        g_prealloc_df2_ws.part_o = ws->part_o;
+        g_prealloc_df2_ws.part_m = ws->part_m;
+        g_prealloc_df2_ws.part_l = ws->part_l;
+    } else {
+        g_prealloc_df2_ws = {};
+    }
+}
+
 static DFlash2AttnWs& get_df2_attn_ws() {
+    if (g_prealloc_df2_ws.part_o) return g_prealloc_df2_ws;
     static DFlash2AttnWs ws;
     if (!ws.part_o) {
         (void)hipMalloc(&ws.part_o, (size_t)DFlash2AttnWs::MAX_SPLITS * 8 * 16 * 128 * sizeof(float));

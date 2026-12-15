@@ -53,11 +53,12 @@ bool BpeTokenizer::init(const GgufTokenizerData& data) {
     for (int b = 161; b <= 172; ++b) direct[b] = true;
     for (int b = 174; b <= 255; ++b) direct[b] = true;
 
+    for (int i = 0; i < 512; ++i) unicode_to_byte_[i] = -1;
     uint32_t extra = 256;
     for (int b = 0; b < 256; ++b) {
         uint32_t cp = direct[b] ? (uint32_t)b : extra++;
         byte_to_unicode_[b] = cp_to_utf8(cp);
-        unicode_to_byte_[cp] = (uint8_t)b;
+        if (cp < 512) unicode_to_byte_[cp] = (int16_t)b;
     }
 
     id_to_token_ = data.tokens;
@@ -68,17 +69,41 @@ bool BpeTokenizer::init(const GgufTokenizerData& data) {
     token_to_id_.reserve(id_to_token_.size() * 2);
     special_tokens_.clear();
 
+    std::vector<uint8_t> is_special_flag(id_to_token_.size(), 0);
     for (int32_t i = 0; i < (int32_t)id_to_token_.size(); ++i) {
         const auto& tok = id_to_token_[i];
         token_to_id_[tok] = i;
         bool is_special = (!data.token_types.empty() && i < (int32_t)data.token_types.size() && data.token_types[i] == 3);
         if (is_special && tok.size() >= 3) {
+            is_special_flag[i] = 1;
             special_tokens_.push_back({tok, i});
         }
     }
     // Sort special tokens longest-first for greedy matching
     std::sort(special_tokens_.begin(), special_tokens_.end(),
               [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+
+    // Precompute O(1) zero-copy decoded UTF-8 table for every vocab ID once at startup!
+    id_to_decoded_.resize(id_to_token_.size());
+    for (size_t id = 0; id < id_to_token_.size(); ++id) {
+        const std::string& tok = id_to_token_[id];
+        if (is_special_flag[id]) {
+            id_to_decoded_[id] = tok;
+            continue;
+        }
+        std::string out;
+        out.reserve(tok.size());
+        size_t i = 0;
+        while (i < tok.size()) {
+            uint32_t cp = next_utf8_cp(tok, i);
+            if (cp < 512 && unicode_to_byte_[cp] >= 0) {
+                out.push_back((char)unicode_to_byte_[cp]);
+            } else {
+                out += cp_to_utf8(cp);
+            }
+        }
+        id_to_decoded_[id] = std::move(out);
+    }
 
     if (auto it = token_to_id_.find("<|im_start|>"); it != token_to_id_.end()) im_start_id_ = it->second;
     if (auto it = token_to_id_.find("<|im_end|>"); it != token_to_id_.end()) im_end_id_ = it->second;
@@ -104,11 +129,19 @@ static bool is_ascii_alpha(uint8_t c) { return (c >= 'a' && c <= 'z') || (c >= '
 static bool is_ascii_digit(uint8_t c) { return c >= '0' && c <= '9'; }
 static bool is_ascii_space(uint8_t c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 
-void BpeTokenizer::bpe_encode_segment(const std::string& raw, std::vector<int32_t>& out) const {
+void BpeTokenizer::bpe_encode_segment(std::string_view raw, std::vector<int32_t>& out) const {
     if (raw.empty()) return;
+    out.reserve(out.size() + raw.size() / 3 + 8);
 
-    // Simple GPT-2 / Qwen pre-tokenizer splitter (word chunks + digits + punctuation + whitespace)
-    std::vector<std::string> pieces;
+    std::lock_guard<std::mutex> cache_lk(piece_cache_mtx_);
+    std::string key;
+    key.reserve(64);
+    std::vector<std::string> syms;
+    syms.reserve(64);
+    std::vector<int32_t> piece_ids;
+    piece_ids.reserve(32);
+
+    // Stream GPT-2 / Qwen pre-tokenizer pieces directly via zero-copy string_view!
     size_t pos = 0, n = raw.size();
     while (pos < n) {
         size_t start = pos;
@@ -129,20 +162,14 @@ void BpeTokenizer::bpe_encode_segment(const std::string& raw, std::vector<int32_
         } else {
             pos++;
             while (pos < n && !is_ascii_alpha((uint8_t)raw[pos]) && !is_ascii_digit((uint8_t)raw[pos]) && !is_ascii_space((uint8_t)raw[pos])) {
-                // Keep punctuation short if needed, break on newline
                 if (pos - start >= 3) break;
                 pos++;
             }
         }
-        pieces.push_back(raw.substr(start, pos - start));
-    }
 
-    std::lock_guard<std::mutex> cache_lk(piece_cache_mtx_);
-    std::string key;
-    key.reserve(32);
+        std::string_view piece = raw.substr(start, pos - start);
 
-    for (const auto& piece : pieces) {
-        // Fast O(1) piece cache lookup (avoid recomputing BPE merges on repeated words/code tokens!)
+        // Zero-copy O(1) piece cache lookup (transparent string_view hash!)
         if (piece.size() <= 64) {
             auto cit = piece_cache_.find(piece);
             if (cit != piece_cache_.end()) {
@@ -151,12 +178,11 @@ void BpeTokenizer::bpe_encode_segment(const std::string& raw, std::vector<int32_
             }
         }
 
-        // Map each raw byte to GPT-2 unicode symbol
-        std::vector<std::string> syms;
-        syms.reserve(piece.size());
-        for (uint8_t b : piece) syms.push_back(byte_to_unicode_[b]);
+        // Map each raw byte to GPT-2 unicode symbol (reusing single scratch vector!)
+        syms.clear();
+        for (char ch : piece) syms.push_back(byte_to_unicode_[(uint8_t)ch]);
 
-        // Iteratively apply lowest-rank BPE merge (reusing single scratch key string -> zero loop allocs!)
+        // Iteratively apply lowest-rank BPE merge
         while (syms.size() >= 2) {
             int32_t best_rank = INT_MAX;
             size_t  best_idx  = 0;
@@ -175,8 +201,7 @@ void BpeTokenizer::bpe_encode_segment(const std::string& raw, std::vector<int32_
             syms.erase(syms.begin() + (ptrdiff_t)(best_idx + 1));
         }
 
-        std::vector<int32_t> piece_ids;
-        piece_ids.reserve(syms.size());
+        piece_ids.clear();
         for (const auto& s : syms) {
             auto it = token_to_id_.find(s);
             if (it != token_to_id_.end()) {
@@ -186,17 +211,17 @@ void BpeTokenizer::bpe_encode_segment(const std::string& raw, std::vector<int32_
         out.insert(out.end(), piece_ids.begin(), piece_ids.end());
 
         if (piece.size() <= 64 && piece_cache_.size() < 131072) {
-            piece_cache_.emplace(piece, std::move(piece_ids));
+            piece_cache_.emplace(std::string(piece), piece_ids);
         }
     }
 }
 
-int32_t BpeTokenizer::special_token_id(const std::string& tok) const {
+int32_t BpeTokenizer::special_token_id(std::string_view tok) const {
     auto it = token_to_id_.find(tok);
     return (it != token_to_id_.end()) ? it->second : -1;
 }
 
-void BpeTokenizer::encode_append(const std::string& text, std::vector<int32_t>& ids, bool allow_special) const {
+void BpeTokenizer::encode_append(std::string_view text, std::vector<int32_t>& ids, bool allow_special) const {
     if (text.empty()) return;
     if (!allow_special) {
         bpe_encode_segment(text, ids);
@@ -232,39 +257,27 @@ void BpeTokenizer::encode_append(const std::string& text, std::vector<int32_t>& 
     }
 }
 
-std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool allow_special) const {
+std::vector<int32_t> BpeTokenizer::encode(std::string_view text, bool allow_special) const {
     std::vector<int32_t> ids;
+    ids.reserve(text.size() / 3 + 16);
     encode_append(text, ids, allow_special);
     return ids;
 }
 
+const std::string& BpeTokenizer::decode_token_ref(int32_t id) const {
+    static const std::string kEmpty;
+    if (id < 0 || id >= (int32_t)id_to_decoded_.size()) return kEmpty;
+    return id_to_decoded_[id];
+}
+
 std::string BpeTokenizer::decode_token(int32_t id) const {
-    if (id < 0 || id >= (int32_t)id_to_token_.size()) return "";
-    const std::string& tok = id_to_token_[id];
-    // Return special tokens cleanly as-is (or skip if control)
-    if (tok.size() >= 4 && tok.front() == '<' && tok.back() == '>') {
-        for (const auto& [st, sid] : special_tokens_) {
-            if (sid == id) return tok;
-        }
-    }
-    std::string out;
-    out.reserve(tok.size());
-    size_t i = 0;
-    while (i < tok.size()) {
-        uint32_t cp = next_utf8_cp(tok, i);
-        auto it = unicode_to_byte_.find(cp);
-        if (it != unicode_to_byte_.end()) {
-            out.push_back((char)it->second);
-        } else {
-            out += cp_to_utf8(cp);
-        }
-    }
-    return out;
+    return decode_token_ref(id);
 }
 
 std::string BpeTokenizer::decode(const std::vector<int32_t>& ids) const {
     std::string s;
-    for (int32_t id : ids) s += decode_token(id);
+    s.reserve(ids.size() * 4);
+    for (int32_t id : ids) s += decode_token_ref(id);
     return s;
 }
 

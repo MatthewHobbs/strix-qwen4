@@ -297,11 +297,13 @@ __global__ void qsa_score_blocks_kernel(
     }
 
     const __half* kb = idx_k_pool + (size_t)b * idx_head_dim;
-    // Load 4 elements per lane (32 * 4 = 128!)
-    float k0 = __half2float(kb[lane * 4 + 0]);
-    float k1 = __half2float(kb[lane * 4 + 1]);
-    float k2 = __half2float(kb[lane * 4 + 2]);
-    float k3 = __half2float(kb[lane * 4 + 3]);
+    // Strict-aliasing-safe 64-bit vectorized load of 4 FP16 elements per lane (32 * 4 = 128!)
+    struct alignas(8) Half4 { __half h0, h1, h2, h3; };
+    Half4 kv = *reinterpret_cast<const Half4*>(kb + lane * 4);
+    float k0 = __half2float(kv.h0);
+    float k1 = __half2float(kv.h1);
+    float k2 = __half2float(kv.h2);
+    float k3 = __half2float(kv.h3);
 
     float total_score = 0.0f;
     for (int32_t h = 0; h < idx_n_heads; ++h) {
@@ -473,19 +475,27 @@ void launch_qsa_indexer_select(
     int32_t start_pos, int32_t M, int32_t idx_n_heads, int32_t idx_head_dim,
     int32_t compress_ratio, int32_t block_topk, hipStream_t stream)
 {
-    int32_t max_blocks = (start_pos + M) / compress_ratio;
-    if (max_blocks <= block_topk) return; // All blocks fit within budget; skip!
+    int32_t total_max_blocks = (start_pos + M) / compress_ratio;
+    if (total_max_blocks <= block_topk) return; // All blocks fit within budget; skip!
 
-    int32_t grid_x = (max_blocks + 3) >> 2; // 4 waves/block
-    hipLaunchKernelGGL(
-        qsa_score_blocks_kernel, dim3(grid_x, M), dim3(128), 0, stream,
-        idx_q, idx_k_pool_cache, block_scores,
-        start_pos, M, max_blocks, idx_n_heads, idx_head_dim, compress_ratio);
-
-    hipLaunchKernelGGL(
-        qsa_select_topk_blocks_kernel, dim3(M), dim3(256), 0, stream,
-        block_scores, selected_blocks, num_selected,
-        start_pos, M, max_blocks, compress_ratio, block_topk);
+    // Strip-mine over M in chunks of QSA_IDX_SCORE_STRIP (128):
+    // Keeps block_scores 16x smaller (33.5 MB vs 537 MB at ctx=262K) AND MALL-hot!
+    for (int32_t m0 = 0; m0 < M; m0 += QSA_IDX_SCORE_STRIP) {
+        int32_t m_len = (M - m0 < QSA_IDX_SCORE_STRIP) ? (M - m0) : QSA_IDX_SCORE_STRIP;
+        int32_t strip_start = start_pos + m0;
+        int32_t max_blocks  = (strip_start + m_len) / compress_ratio;
+        if (max_blocks > block_topk) {
+            int32_t grid_x = (max_blocks + 3) >> 2; // 4 waves/block
+            hipLaunchKernelGGL(
+                qsa_score_blocks_kernel, dim3(grid_x, m_len), dim3(128), 0, stream,
+                idx_q + (size_t)m0 * idx_n_heads * idx_head_dim, idx_k_pool_cache, block_scores,
+                strip_start, m_len, max_blocks, idx_n_heads, idx_head_dim, compress_ratio);
+        }
+        hipLaunchKernelGGL(
+            qsa_select_topk_blocks_kernel, dim3(m_len), dim3(256), 0, stream,
+            block_scores, selected_blocks + (size_t)m0 * block_topk, num_selected + m0,
+            strip_start, m_len, max_blocks, compress_ratio, block_topk);
+    }
 }
 
 // ============================================================================
@@ -599,7 +609,20 @@ struct QsaSplitWs {
     float* part_l = nullptr; // [MAX_TOTAL_SPLITS * 16]
 };
 
+static QsaSplitWs g_prealloc_qsa_ws{};
+
+void qsa_set_split_workspace(const PreallocQsaSplitWs* ws) {
+    if (ws && ws->part_o) {
+        g_prealloc_qsa_ws.part_o = ws->part_o;
+        g_prealloc_qsa_ws.part_m = ws->part_m;
+        g_prealloc_qsa_ws.part_l = ws->part_l;
+    } else {
+        g_prealloc_qsa_ws = {};
+    }
+}
+
 static QsaSplitWs& get_qsa_split_ws() {
+    if (g_prealloc_qsa_ws.part_o) return g_prealloc_qsa_ws;
     static QsaSplitWs ws;
     if (!ws.part_o) {
         (void)hipMalloc(&ws.part_o, (size_t)QsaSplitWs::MAX_TOTAL_SPLITS * 16 * 256 * sizeof(float));

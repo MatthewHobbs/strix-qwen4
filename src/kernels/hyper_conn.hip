@@ -40,28 +40,30 @@ __device__ __forceinline__ float fast_silu(float x) {
 }
 
 // ============================================================================
-// 1. Broadcast initial token embedding [M, H] -> 4-stream [M, 4*H]
+// 1. Broadcast initial token embedding [M, H] -> 4-stream [M, 4*H] (float4 128B)
 // ============================================================================
 __global__ void hc_init_kernel(
     const float* __restrict__ emb,
     float*       __restrict__ res_hc,
     int32_t M, int32_t H, int32_t hc_count)
 {
-    int32_t m = blockIdx.y;
-    int32_t d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (m >= M || d >= H) return;
-    float v = emb[(size_t)m * H + d];
-    float* dst = res_hc + (size_t)m * (hc_count * H);
+    int32_t m  = blockIdx.y;
+    int32_t d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    int32_t H4 = H >> 2;
+    if (m >= M || d4 >= H4) return;
+    float4 v = reinterpret_cast<const float4*>(emb)[(size_t)m * H4 + d4];
+    float4* dst = reinterpret_cast<float4*>(res_hc) + (size_t)m * (hc_count * H4);
     #pragma unroll
     for (int32_t c = 0; c < hc_count; ++c) {
-        dst[c * H + d] = v;
+        dst[c * H4 + d4] = v;
     }
 }
 
 void launch_hc_init(
     const float* emb, float* res_hc, int32_t M, int32_t H, int32_t hc_count, hipStream_t stream)
 {
-    hipLaunchKernelGGL(hc_init_kernel, dim3((H + 255) / 256, M), dim3(256), 0, stream,
+    int32_t H4 = H >> 2;
+    hipLaunchKernelGGL(hc_init_kernel, dim3((H4 + 255) / 256, M), dim3(256), 0, stream,
                        emb, res_hc, M, H, hc_count);
 }
 

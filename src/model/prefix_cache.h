@@ -147,6 +147,18 @@ private:
         PinnedBuf() = default;
         PinnedBuf(const PinnedBuf&) = delete;
         PinnedBuf& operator=(const PinnedBuf&) = delete;
+        PinnedBuf(PinnedBuf&& o) noexcept
+            : host_ptr(o.host_ptr), dev_ptr(o.dev_ptr), bytes(o.bytes), pinned(o.pinned) {
+            o.host_ptr = nullptr; o.dev_ptr = nullptr; o.bytes = 0; o.pinned = false;
+        }
+        PinnedBuf& operator=(PinnedBuf&& o) noexcept {
+            if (this != &o) {
+                free_buf();
+                host_ptr = o.host_ptr; dev_ptr = o.dev_ptr; bytes = o.bytes; pinned = o.pinned;
+                o.host_ptr = nullptr; o.dev_ptr = nullptr; o.bytes = 0; o.pinned = false;
+            }
+            return *this;
+        }
     };
 
     struct KvBlock {
@@ -168,13 +180,20 @@ private:
     };
 
     void evict_to_fit(size_t incoming_bytes);
-    void release_checkpoint_blocks(const Checkpoint& cp);
+    void release_checkpoint_blocks(Checkpoint& cp);
+    bool acquire_rec_buf(PinnedBuf& dst, size_t n_bytes);
+    bool acquire_kv_blk_buf(PinnedBuf& dst, size_t n_bytes);
+    bool acquire_tail_buf(PinnedBuf& dst, size_t n_bytes);
+    void trim_free_pools();
+    void index_checkpoint(Checkpoint* cp);
+    void unindex_checkpoint(Checkpoint* cp);
     size_t kv_block_bytes() const;
     size_t kv_tail_bytes(int32_t tail_len) const;
     size_t rec_state_bytes() const;
 
     size_t budget_bytes_ = 0;
     size_t used_bytes_   = 0;
+    size_t pooled_bytes_ = 0;
 
     std::vector<QsaLayerPtrs> qsa_layers_;
     std::vector<GdnLayerPtrs> gdn_layers_;
@@ -195,6 +214,18 @@ private:
 
     std::unordered_map<BlockKey, std::unique_ptr<KvBlock>, BlockKeyHash> kv_blocks_;
     std::vector<std::unique_ptr<Checkpoint>> checkpoints_;
+    std::unordered_map<uint64_t, std::vector<Checkpoint*>> cp_by_hash_; // O(1) exact dedup lookup!
+
+    // Pinned buffer recycling free-lists (eliminates KFD hipHostFree/hipHostMalloc pinning churn!)
+    std::vector<PinnedBuf> free_rec_bufs_;
+    std::vector<PinnedBuf> free_kv_blks_;
+    std::vector<PinnedBuf> free_tail_bufs_;
+
+    // Preallocated scratch vectors for zero-alloc save_checkpoint & match_and_restore
+    std::vector<BlockKey>   tmp_blk_keys_;
+    std::vector<uint8_t*>   tmp_dev_ptrs_;
+    std::vector<int32_t>    tmp_blk_ids_;
+    std::vector<PrefixHash> tmp_ph_;
 
     uint64_t use_clock_       = 0;
     uint64_t total_hits_      = 0;

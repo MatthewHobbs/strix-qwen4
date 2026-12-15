@@ -221,11 +221,45 @@ void launch_gdn_state_replay(
     float* state_inout, int32_t n_accept, int32_t n_k_heads, int32_t n_v_heads, int32_t head_dim,
     hipStream_t stream);
 
-// Fast conv1d state rewind for MTP partial acceptance (writes exact last 3 raw qkv rows)
+// Fast conv1d state rewind for MTP partial acceptance (SoA [hist_len, channels], supports in-place!)
 void launch_conv_state_rewind(
     const float* qkvz_batch, const float* prev_conv_state, float* new_conv_state,
     int32_t n_accept, int32_t channels, int32_t qkvz_stride, int32_t hist_len,
     hipStream_t stream);
+
+// Preallocated 64B-aligned per-layer descriptor for 1-launch batched 30-layer speculative commit!
+struct alignas(64) GdnReplayLayerDesc {
+    const float* replay_k;
+    const float* replay_v;
+    const float* replay_beta;
+    const float* replay_decay;
+    const float* replay_qkvz;
+    float*       gdn_state;
+    float*       conv_state;
+    uint64_t     pad0;
+};
+
+void launch_gdn_state_replay_batched(
+    const GdnReplayLayerDesc* descs_dev, int32_t n_layers,
+    int32_t n_accept, int32_t n_k_heads, int32_t n_v_heads, int32_t head_dim,
+    hipStream_t stream);
+
+void launch_conv_state_rewind_batched(
+    const GdnReplayLayerDesc* descs_dev, int32_t n_layers,
+    int32_t n_accept, int32_t channels, int32_t qkvz_stride, int32_t hist_len,
+    hipStream_t stream);
+
+// Preallocated external GPU workspace hooks (eliminates all runtime lazy hipMalloc stalls!)
+struct PreallocGdnWyWs {
+    static constexpr int MAX_CHUNKS = 64;
+    void* W       = nullptr; // [MAX_CHUNKS * 32 * 32 * 128] fp16
+    void* U0      = nullptr; // [MAX_CHUNKS * 32 * 32 * 128] fp16
+    void* Qs      = nullptr; // [MAX_CHUNKS * 32 * 32 * 128] fp16
+    void* Kt      = nullptr; // [MAX_CHUNKS * 32 * 32 * 128] fp16
+    void* Mcausal = nullptr; // [MAX_CHUNKS * 32 * 32 * 32]  fp16
+    float* cdecay = nullptr; // [MAX_CHUNKS * 32]            fp32
+};
+void gdn_set_wy_workspace(const PreallocGdnWyWs* ws);
 
 // ============================================================================
 // 5. Qwen Sparse Attention (QSA) + Incremental Block-Pooled Indexer
@@ -253,6 +287,8 @@ void launch_qsa_prep_and_pool(
     float rope_theta, float eps, hipStream_t stream,
     const int32_t* start_pos_dev = nullptr);
 
+constexpr int32_t QSA_IDX_SCORE_STRIP = 128;
+
 void launch_qsa_indexer_select(
     const float*  idx_q,           // [M, 4, 128]
     const __half* idx_k_pool_cache,// [max_blocks, 128]
@@ -274,6 +310,14 @@ void launch_qsa_flash_attn_gated(
     int32_t num_q_heads, int32_t num_kv_heads, int32_t head_dim,
     int32_t compress_ratio, int32_t block_topk, bool use_sparse, hipStream_t stream,
     const int32_t* start_pos_dev = nullptr);
+
+struct PreallocQsaSplitWs {
+    static constexpr int MAX_TOTAL_SPLITS = 144;
+    float* part_o = nullptr; // [MAX_TOTAL_SPLITS * 16 * 256]
+    float* part_m = nullptr; // [MAX_TOTAL_SPLITS * 16]
+    float* part_l = nullptr; // [MAX_TOTAL_SPLITS * 16]
+};
+void qsa_set_split_workspace(const PreallocQsaSplitWs* ws);
 
 // ============================================================================
 // 6. Fused MoE Router + Top-8 Routed Experts + Sigmoid-Gated Shared Expert
@@ -321,6 +365,25 @@ void launch_moe_prefill_grouped(
     ActQ8          scratch_q8_inter,
     float*         out_f32,        // [M, 2048]
     int32_t M, int32_t top_k, int32_t num_experts, hipStream_t stream);
+
+struct PreallocMoeWs {
+    void*    dedup_table        = nullptr; // >= 4224 bytes, 128B aligned
+    float*   router_logits      = nullptr; // [cap_router_floats]
+    size_t   cap_router_floats  = 0;
+    int32_t  cap_pairs          = 0;
+    int32_t  cap_tiles          = 0;
+    int32_t  cap_H              = 0;
+    int32_t* tile_meta          = nullptr; // [cap_tiles * 3]
+    int32_t* total_tiles        = nullptr; // [1]
+    int32_t* sorted_tok         = nullptr; // [cap_pairs]
+    int32_t* sorted_pair        = nullptr; // [cap_pairs]
+    float*   sorted_w           = nullptr; // [cap_pairs]
+    int8_t*  h_qs               = nullptr; // [cap_pairs * 512]
+    void*    h_d                = nullptr; // [cap_pairs * 16] __half
+    void*    h_sum16            = nullptr; // [cap_pairs * 16] __half2
+    float*   partial_out        = nullptr; // [cap_pairs * cap_H]
+};
+void moe_set_workspaces(const PreallocMoeWs* ws);
 
 // ============================================================================
 // 7. Per-Layer N-Gram Embedding (PLE / Engram) Gate + Dilated Causal Conv1D
@@ -389,5 +452,13 @@ void launch_dflash2_selector_walk(
     const uint16_t* pred_cb, const uint16_t* succ_cb,
     int32_t anchor_tok, int32_t D1, int32_t K, int32_t R,
     int32_t* draft_ids_out, hipStream_t stream);
+
+struct PreallocDFlash2AttnWs {
+    static constexpr int MAX_SPLITS = 20;
+    float* part_o = nullptr; // [MAX_SPLITS * 8 * 16 * 128]
+    float* part_m = nullptr; // [MAX_SPLITS * 8 * 16]
+    float* part_l = nullptr; // [MAX_SPLITS * 8 * 16]
+};
+void dflash2_set_attn_workspace(const PreallocDFlash2AttnWs* ws);
 
 } // namespace strix

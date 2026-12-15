@@ -174,7 +174,7 @@ int main(int argc, char** argv) {
     strix::GenerationStats stats;
     auto generated = engine.generate_sampled(prompt_ids, max_tokens, sampling, stats, [&](int32_t tok_id) -> bool {
         if (!quiet && !engine.tokenizer().is_stop_token(tok_id)) {
-            std::string piece = engine.tokenizer().decode_token(tok_id);
+            const std::string& piece = engine.tokenizer().decode_token_ref(tok_id);
             fwrite(piece.data(), 1, piece.size(), stdout);
             fflush(stdout);
         }

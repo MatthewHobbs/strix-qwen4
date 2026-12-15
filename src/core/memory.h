@@ -45,6 +45,7 @@ public:
     size_t used()     const { return offset_; }
     size_t capacity() const { return capacity_; }
     void*  base()     const { return base_; }
+    void   set_offset(size_t off) { offset_ = off; }
 
 private:
     void*       base_     = nullptr;
@@ -93,5 +94,9 @@ struct ZeroCopyBuffer {
 
 void gpu_memcpy_h2d(void* dst_dev, const void* src_host, size_t bytes);
 void gpu_memset_zero(void* dst_dev, size_t bytes);
+
+// Reusable pinned host staging buffer for zero-churn weight repacking (freed right after load!)
+void* acquire_repack_staging(size_t min_bytes);
+void  release_repack_staging();
 
 } // namespace strix

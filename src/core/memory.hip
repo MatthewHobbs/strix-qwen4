@@ -110,11 +110,42 @@ void ZeroCopyBuffer::free_buf() {
 void gpu_memcpy_h2d(void* dst_dev, const void* src_host, size_t bytes) {
     if (bytes == 0) return;
     HIP_CHECK(hipMemcpy(dst_dev, src_host, bytes, hipMemcpyHostToDevice));
+    // Pinned host->device hipMemcpy may return asynchronously on ROCm; sync before staging buffer reuse!
+    HIP_CHECK(hipDeviceSynchronize());
 }
 
 void gpu_memset_zero(void* dst_dev, size_t bytes) {
     if (bytes == 0) return;
     HIP_CHECK(hipMemset(dst_dev, 0, bytes));
+}
+
+namespace {
+void*  g_repack_staging_ptr = nullptr;
+size_t g_repack_staging_cap = 0;
+} // namespace
+
+void* acquire_repack_staging(size_t min_bytes) {
+    size_t need = align_up(min_bytes, 4096);
+    if (need > g_repack_staging_cap) {
+        if (g_repack_staging_ptr) {
+            (void)hipHostFree(g_repack_staging_ptr);
+            g_repack_staging_ptr = nullptr;
+            g_repack_staging_cap = 0;
+        }
+        // Allocate pinned host memory directly (zero single-threaded memset, zero ROCm pageable bounce copy!)
+        size_t alloc_sz = std::max(need, (size_t)(256ULL << 20));
+        HIP_CHECK(hipHostMalloc(&g_repack_staging_ptr, alloc_sz, hipHostMallocDefault));
+        g_repack_staging_cap = alloc_sz;
+    }
+    return g_repack_staging_ptr;
+}
+
+void release_repack_staging() {
+    if (g_repack_staging_ptr) {
+        (void)hipHostFree(g_repack_staging_ptr);
+        g_repack_staging_ptr = nullptr;
+        g_repack_staging_cap = 0;
+    }
 }
 
 } // namespace strix

@@ -4,10 +4,25 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace strix {
+
+struct TransparentSvHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+};
+
+struct TransparentSvEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept {
+        return a == b;
+    }
+};
 
 // Clean-room GPT-2 Byte-Level BPE Tokenizer initialized directly from GGUF KV metadata.
 class BpeTokenizer {
@@ -15,10 +30,11 @@ public:
     bool init(const GgufTokenizerData& data);
 
     // Encode raw UTF-8 text (allow_special=false prevents prompt injection from user/tool data!)
-    std::vector<int32_t> encode(const std::string& text, bool allow_special = true) const;
-    void encode_append(const std::string& text, std::vector<int32_t>& out, bool allow_special = false) const;
+    std::vector<int32_t> encode(std::string_view text, bool allow_special = true) const;
+    void encode_append(std::string_view text, std::vector<int32_t>& out, bool allow_special = false) const;
 
-    // Decode a single token or sequence of tokens back to UTF-8 text
+    // Zero-copy O(1) precomputed single-token decode & multi-token decode
+    const std::string& decode_token_ref(int32_t id) const;
     std::string decode_token(int32_t id) const;
     std::string decode(const std::vector<int32_t>& ids) const;
 
@@ -27,7 +43,7 @@ public:
                                      const std::string& system_prompt = "",
                                      bool enable_thinking = false) const;
 
-    int32_t special_token_id(const std::string& tok) const;
+    int32_t special_token_id(std::string_view tok) const;
     int32_t im_start_id() const { return im_start_id_; }
     int32_t im_end_id() const { return im_end_id_; }
     int32_t think_start_id() const { return think_start_id_; }
@@ -40,19 +56,20 @@ public:
     bool    is_stop_token(int32_t id) const;
 
 private:
-    void bpe_encode_segment(const std::string& raw_bytes, std::vector<int32_t>& out) const;
+    void bpe_encode_segment(std::string_view raw_bytes, std::vector<int32_t>& out) const;
 
-    std::vector<std::string>            id_to_token_;
-    std::unordered_map<std::string, int32_t> token_to_id_;
-    std::unordered_map<std::string, int32_t> merge_ranks_;
+    std::vector<std::string> id_to_token_;
+    std::vector<std::string> id_to_decoded_; // Precomputed UTF-8 strings -> O(1) zero-copy decode!
+    std::unordered_map<std::string, int32_t, TransparentSvHash, TransparentSvEqual> token_to_id_;
+    std::unordered_map<std::string, int32_t, TransparentSvHash, TransparentSvEqual> merge_ranks_;
     std::vector<std::pair<std::string, int32_t>> special_tokens_; // sorted longest-first
 
     std::string byte_to_unicode_[256];
-    std::unordered_map<uint32_t, uint8_t> unicode_to_byte_;
+    int16_t     unicode_to_byte_[512]; // Flat L1 LUT (all GPT-2 mapped codepoints < 324; -1 = passthrough)
 
-    // Fast piece-level BPE memoization cache (turns 50K-tok multi-turn re-tokenization from ~300ms -> <8ms!)
+    // Fast piece-level BPE memoization cache with zero-copy string_view lookup!
     mutable std::mutex piece_cache_mtx_;
-    mutable std::unordered_map<std::string, std::vector<int32_t>> piece_cache_;
+    mutable std::unordered_map<std::string, std::vector<int32_t>, TransparentSvHash, TransparentSvEqual> piece_cache_;
 
     int32_t eos_id_             = 248046;
     int32_t pad_id_             = 248044;

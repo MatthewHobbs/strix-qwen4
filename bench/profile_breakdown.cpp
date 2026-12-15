@@ -50,7 +50,9 @@ static void profile_batch(Qwen4Engine& eng, int M, int start_pos, const char* la
         if (lw.has_ple) {
             tm.start(st);
             (void)hipMemcpyAsync(eng.buf_mixed_, eng.zc_ple_emb_.host_ptr, (size_t)M*H*4, hipMemcpyHostToDevice, st);
-            launch_quantize_act_q8(eng.buf_mixed_, eng.q8_2048_, M, H, st);
+            const bool ple_needs_q8 = (lw.ple_key.fmt != WeightFormat::F16 && lw.ple_key.fmt != WeightFormat::F32)
+                                   || (lw.ple_value.fmt != WeightFormat::F16 && lw.ple_value.fmt != WeightFormat::F32);
+            if (ple_needs_q8) launch_quantize_act_q8(eng.buf_mixed_, eng.q8_2048_, M, H, st);
             launch_linear(lw.ple_key, eng.q8_2048_, eng.buf_mixed_, eng.buf_ple_key_, M, st);
             launch_linear(lw.ple_value, eng.q8_2048_, eng.buf_mixed_, eng.buf_ple_val_, M, st);
             launch_ple_gate_and_conv(eng.buf_res_hc_, eng.buf_ple_key_, eng.buf_ple_val_,
@@ -86,7 +88,7 @@ static void profile_batch(Qwen4Engine& eng, int M, int start_pos, const char* la
             t_gdn_proj += tm.stop(st);
         } else {
             tm.start(st);
-            launch_linear(lw.attn_q, eng.q8_2048_, eng.buf_mixed_, eng.buf_qkvz_, M, st);
+            launch_linear(lw.attn_q, eng.q8_2048_, eng.buf_mixed_, eng.buf_qsa_qgate_, M, st);
             launch_linear(lw.attn_k, eng.q8_2048_, eng.buf_mixed_, eng.buf_qsa_k_, M, st);
             launch_linear(lw.attn_v, eng.q8_2048_, eng.buf_mixed_, eng.buf_qsa_v_, M, st);
             launch_linear(lw.idx_q_proj, eng.q8_2048_, eng.buf_mixed_, eng.buf_idx_q_raw_, M, st);
@@ -94,19 +96,19 @@ static void profile_batch(Qwen4Engine& eng, int M, int start_pos, const char* la
             t_qsa_proj += tm.stop(st);
 
             tm.start(st);
-            launch_qsa_prep_and_pool(eng.buf_qkvz_, eng.buf_qsa_k_, eng.buf_qsa_v_, eng.buf_idx_q_raw_, eng.buf_idx_k_,
+            launch_qsa_prep_and_pool(eng.buf_qsa_qgate_, eng.buf_qsa_k_, eng.buf_qsa_v_, eng.buf_idx_q_raw_, eng.buf_idx_k_,
                 lw.attn_q_norm, lw.attn_k_norm, lw.idx_q_norm, lw.idx_k_norm, eng.buf_qsa_q_, eng.buf_qsa_gate_,
                 lc.k_cache, lc.v_cache, eng.buf_idx_q_, lc.idx_k_raw, lc.idx_k_pool,
                 start_pos, M, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim, cfg.rope_dim,
                 cfg.idx_n_heads, cfg.idx_head_dim, cfg.idx_compress, cfg.rope_theta, cfg.rms_norm_eps, st);
             launch_qsa_flash_attn_gated(eng.buf_qsa_q_, eng.buf_qsa_gate_, lc.k_cache, lc.v_cache,
-                eng.buf_idx_sel_, eng.buf_idx_nsel_, eng.buf_attn_out_,
+                eng.buf_idx_sel_, eng.buf_idx_nsel_, eng.buf_qsa_attn_out_,
                 start_pos, M, cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim, cfg.idx_compress, 512, false, st);
             t_qsa_attn += tm.stop(st);
 
             tm.start(st);
-            launch_quantize_act_q8(eng.buf_attn_out_, eng.q8_4096_, M, 4096, st);
-            launch_linear(lw.attn_output, eng.q8_4096_, eng.buf_attn_out_, eng.buf_sub_out_, M, st);
+            launch_quantize_act_q8(eng.buf_qsa_attn_out_, eng.q8_4096_, M, 4096, st);
+            launch_linear(lw.attn_output, eng.q8_4096_, eng.buf_qsa_attn_out_, eng.buf_sub_out_, M, st);
             t_qsa_proj += tm.stop(st);
         }
 

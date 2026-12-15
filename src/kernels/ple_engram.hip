@@ -56,7 +56,7 @@ __global__ void ple_gate_norm_kernel(
     sq_k = ple_w32_sum(sq_k);
     sq_q = ple_w32_sum(sq_q);
 
-    __shared__ float sk[8], sq[8];
+    __shared__ float sk[8], sq[8], sd[8];
     int32_t wid = tid >> 5, lane = tid & 31;
     if (lane == 0) { sk[wid] = sq_k; sq[wid] = sq_q; }
     __syncthreads();
@@ -82,20 +82,20 @@ __global__ void ple_gate_norm_kernel(
         dot += kn * qn;
     }
     dot = ple_w32_sum(dot);
-    if (lane == 0) sk[wid] = dot;
+    if (lane == 0) sd[wid] = dot;
     __syncthreads();
     if (wid == 0) {
-        float td = (lane < 8) ? sk[lane] : 0.0f;
+        float td = (lane < 8) ? sd[lane] : 0.0f;
         td = ple_w32_sum(td);
         if (lane == 0) {
             float s = td * rsqrtf((float)H);
             float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
             float signed_sqrt = (s > 0.0f) ? mag : ((s < 0.0f) ? -mag : 0.0f);
-            sk[0] = ple_sigmoid(signed_sqrt);
+            sd[0] = ple_sigmoid(signed_sqrt);
         }
     }
     __syncthreads();
-    float gate = sk[0];
+    float gate = sd[0];
 
     // 3. Compute gated_value = gate * value[d], RMSNorm(gated_value) -> conv_in,
     //    AND add gated_value into res_hc[base + d]!
@@ -142,19 +142,19 @@ __global__ void ple_dilated_conv_add_kernel(
     const int32_t hist = (kernel_size - 1) * dilation; // 9
 
     float w[4];
-    for (int32_t k = 0; k < kernel_size; ++k) w[k] = conv_w[ch * kernel_size + k];
+    if (kernel_size == 4) {
+        float4 wv = *reinterpret_cast<const float4*>(conv_w + (size_t)ch * 4);
+        w[0] = wv.x; w[1] = wv.y; w[2] = wv.z; w[3] = wv.w;
+    } else {
+        for (int32_t k = 0; k < kernel_size; ++k) w[k] = conv_w[ch * kernel_size + k];
+    }
 
-    // Load 9-element rolling buffer into registers
+    // Load 9-element SoA [hist, hc_dim] rolling buffer with 100% coalesced 128B transactions!
     float h[12];
-    for (int32_t s = 0; s < hist; ++s) h[s] = conv_state_in[ch * hist + s];
+    for (int32_t s = 0; s < hist; ++s) h[s] = conv_state_in[(size_t)s * hc_dim + ch];
 
     for (int32_t t = 0; t < M; ++t) {
         float x = conv_in[(size_t)t * hc_dim + ch];
-        // Tap positions relative to current t:
-        //   k = 0 -> t - 9 = h[0]
-        //   k = 1 -> t - 6 = h[3]
-        //   k = 2 -> t - 3 = h[6]
-        //   k = 3 -> t     = x
         float acc = x * w[kernel_size - 1];
         for (int32_t k = 0; k < kernel_size - 1; ++k) {
             acc += h[k * dilation] * w[k];
@@ -166,7 +166,7 @@ __global__ void ple_dilated_conv_add_kernel(
         h[hist - 1] = x;
     }
 
-    for (int32_t s = 0; s < hist; ++s) conv_state_out[ch * hist + s] = h[s];
+    for (int32_t s = 0; s < hist; ++s) conv_state_out[(size_t)s * hc_dim + ch] = h[s];
 }
 
 void launch_ple_gate_and_conv(

@@ -58,16 +58,31 @@ __device__ __forceinline__ float moe_sigmoid(float x) {
 //    - Kernel 1 reads router_w ONCE for all M <= 8 tokens (zero atomics!)
 //    - Kernel 2 computes Softmax + Top-8 + MoeDedupTable in 1 block (~3 us in MALL!)
 // ============================================================================
-struct MoeDedupTable {
-    int32_t n_uniq;
-    int32_t exp_id[64];
-    int32_t tok_cnt[64];
-    int32_t tok_ids[64][8];
-    int32_t inter_rows[64][8];
-    float   weights[64][8];
+// Cache-sector-packed 64B expert slot: every expert's complete metadata
+// (exp_id, tok_cnt, tok_ids[8], inter_rows[8], weights[8]) sits in ONE 64B L1/L2 sector!
+struct alignas(64) MoeExpertSlot {
+    int16_t exp_id;
+    uint8_t tok_cnt;
+    uint8_t pad0;
+    uint8_t tok_ids[8];
+    uint8_t inter_rows[8];
+    uint8_t pad1[12];
+    float   weights[8];
+};
+static_assert(sizeof(MoeExpertSlot) == 64, "MoeExpertSlot must fit in one 64B cache sector");
+
+struct alignas(128) MoeDedupTable {
+    int32_t       n_uniq;
+    int32_t       pad[31];
+    MoeExpertSlot slots[64];
 };
 
+static MoeDedupTable* g_prealloc_dedup_tbl      = nullptr;
+static float*         g_prealloc_router_logits  = nullptr;
+static size_t         g_prealloc_router_cap     = 0;
+
 static MoeDedupTable* get_dedup_table() {
+    if (g_prealloc_dedup_tbl) return g_prealloc_dedup_tbl;
     static MoeDedupTable* ptr = nullptr;
     if (!ptr) (void)hipMalloc(&ptr, sizeof(MoeDedupTable));
     return ptr;
@@ -261,14 +276,15 @@ __global__ void moe_softmax_topk_dedup_256_kernel(
                     int32_t found = exp_to_slot[e];
                     if (found < 0) {
                         found = n_u++;
-                        exp_to_slot[e]      = (int16_t)found;
-                        tbl->exp_id[found]  = e;
-                        tbl->tok_cnt[found] = 0;
+                        exp_to_slot[e]            = (int16_t)found;
+                        tbl->slots[found].exp_id  = (int16_t)e;
+                        tbl->slots[found].tok_cnt = 0;
                     }
-                    int32_t c = tbl->tok_cnt[found]++;
-                    tbl->tok_ids[found][c]    = m;
-                    tbl->inter_rows[found][c] = m * 9 + s;
-                    tbl->weights[found][c]    = w;
+                    MoeExpertSlot& sl = tbl->slots[found];
+                    uint32_t c = sl.tok_cnt++;
+                    sl.tok_ids[c]    = (uint8_t)m;
+                    sl.inter_rows[c] = (uint8_t)(m * 9 + s);
+                    sl.weights[c]    = w;
                 }
             }
             tbl->n_uniq = n_u;
@@ -393,9 +409,12 @@ __global__ void moe_softmax_topk_kernel(
 }
 
 static float* get_router_logits_buf(int32_t M, int32_t num_experts) {
+    size_t need = (size_t)M * num_experts;
+    if (g_prealloc_router_logits && need <= g_prealloc_router_cap) {
+        return g_prealloc_router_logits;
+    }
     static float* ptr = nullptr;
     static size_t cap = 0;
-    size_t need = (size_t)M * num_experts;
     if (need > cap) {
         if (ptr) (void)hipFree(ptr);
         cap = (need < 1024ULL * 256) ? (1024ULL * 256) : need;
@@ -889,14 +908,15 @@ __global__ void moe_build_dedup_kernel(
             int32_t found = exp_to_slot[e];
             if (found < 0) {
                 found = n_u++;
-                exp_to_slot[e]      = (int16_t)found;
-                tbl->exp_id[found]  = e;
-                tbl->tok_cnt[found] = 0;
+                exp_to_slot[e]            = (int16_t)found;
+                tbl->slots[found].exp_id  = (int16_t)e;
+                tbl->slots[found].tok_cnt = 0;
             }
-            int32_t c = tbl->tok_cnt[found]++;
-            tbl->tok_ids[found][c]    = m;
-            tbl->inter_rows[found][c] = m * (top_k + 1) + s;
-            tbl->weights[found][c]    = w;
+            MoeExpertSlot& sl = tbl->slots[found];
+            uint32_t c = sl.tok_cnt++;
+            sl.tok_ids[c]    = (uint8_t)m;
+            sl.inter_rows[c] = (uint8_t)(m * (top_k + 1) + s);
+            sl.weights[c]    = w;
         }
     }
     tbl->n_uniq = n_u;
@@ -946,11 +966,12 @@ __global__ void moe_dedup_gate_up_wpr2_kernel(
         } else {
             int32_t u = slot - 1;
             if (u >= tbl->n_uniq) return;
-            exp_id = tbl->exp_id[u];
-            n_toks = tbl->tok_cnt[u];
+            const MoeExpertSlot& sl = tbl->slots[u];
+            exp_id = (int32_t)sl.exp_id;
+            n_toks = (int32_t)sl.tok_cnt;
             for (int32_t t = 0; t < n_toks; ++t) {
-                tlist[t] = tbl->tok_ids[u][t];
-                dlist[t] = tbl->inter_rows[u][t];
+                tlist[t] = (int32_t)sl.tok_ids[t];
+                dlist[t] = (int32_t)sl.inter_rows[t];
             }
         }
     }
@@ -1168,37 +1189,38 @@ __global__ void moe_dedup_down_scatter_kernel(
     const int32_t sub = tid & 15;
     if (row >= H) return;
 
-    const int32_t exp_id = tbl->exp_id[u];
-    const int32_t n_toks = tbl->tok_cnt[u];
+    const MoeExpertSlot& sl = tbl->slots[u];
+    const int32_t exp_id = (int32_t)sl.exp_id;
+    const int32_t n_toks = (int32_t)sl.tok_cnt;
 
     if (n_toks == 1) {
-        int32_t r0 = tbl->inter_rows[u][0];
+        int32_t r0 = (int32_t)sl.inter_rows[0];
         int32_t rlist[1] = { r0 };
         float   acc[1];
         dot_row_k512_hw<FMT_R, 1>(d_qs, d_qh, d_sc, d_ds, d_sqs, d_sqh, d_ssc, d_sds, exp_id, row, inter_u4, inter_d, inter_s, rlist, 1, acc, sub);
         if (sub == 0) {
-            partial_out[(size_t)r0 * H + row] = tbl->weights[u][0] * acc[0];
+            partial_out[(size_t)r0 * H + row] = sl.weights[0] * acc[0];
         }
         return;
     } else if (n_toks == 2) {
-        int32_t r0 = tbl->inter_rows[u][0], r1 = tbl->inter_rows[u][1];
+        int32_t r0 = (int32_t)sl.inter_rows[0], r1 = (int32_t)sl.inter_rows[1];
         int32_t rlist[2] = { r0, r1 };
         float   acc[2];
         dot_row_k512_hw<FMT_R, 2>(d_qs, d_qh, d_sc, d_ds, d_sqs, d_sqh, d_ssc, d_sds, exp_id, row, inter_u4, inter_d, inter_s, rlist, 2, acc, sub);
         if (sub == 0) {
-            partial_out[(size_t)r0 * H + row] = tbl->weights[u][0] * acc[0];
-            partial_out[(size_t)r1 * H + row] = tbl->weights[u][1] * acc[1];
+            partial_out[(size_t)r0 * H + row] = sl.weights[0] * acc[0];
+            partial_out[(size_t)r1 * H + row] = sl.weights[1] * acc[1];
         }
         return;
     }
 
     int32_t rlist[MAX_T];
-    for (int32_t t = 0; t < n_toks; ++t) rlist[t] = tbl->inter_rows[u][t];
+    for (int32_t t = 0; t < n_toks; ++t) rlist[t] = (int32_t)sl.inter_rows[t];
     float acc[MAX_T];
     dot_row_k512_hw<FMT_R, MAX_T>(d_qs, d_qh, d_sc, d_ds, d_sqs, d_sqh, d_ssc, d_sds, exp_id, row, inter_u4, inter_d, inter_s, rlist, n_toks, acc, sub);
     if (sub == 0) {
         for (int32_t t = 0; t < n_toks; ++t) {
-            partial_out[(size_t)rlist[t] * H + row] = tbl->weights[u][t] * acc[t];
+            partial_out[(size_t)rlist[t] * H + row] = sl.weights[t] * acc[t];
         }
     }
 }
@@ -1357,7 +1379,41 @@ struct MoePrefillGpuWs {
     float*   partial_out= nullptr; // [cap_pairs * H] (zero-atomic deterministic scatter!)
 };
 
+static MoePrefillGpuWs g_prealloc_moe_pf_ws{};
+
+void moe_set_workspaces(const PreallocMoeWs* ws) {
+    if (ws) {
+        g_prealloc_dedup_tbl      = static_cast<MoeDedupTable*>(ws->dedup_table);
+        g_prealloc_router_logits  = ws->router_logits;
+        g_prealloc_router_cap     = ws->cap_router_floats;
+        g_prealloc_moe_pf_ws.cap_pairs   = ws->cap_pairs;
+        g_prealloc_moe_pf_ws.cap_tiles   = ws->cap_tiles;
+        g_prealloc_moe_pf_ws.cap_H       = ws->cap_H;
+        g_prealloc_moe_pf_ws.tile_meta   = ws->tile_meta;
+        g_prealloc_moe_pf_ws.total_tiles = ws->total_tiles;
+        g_prealloc_moe_pf_ws.sorted_tok  = ws->sorted_tok;
+        g_prealloc_moe_pf_ws.sorted_pair = ws->sorted_pair;
+        g_prealloc_moe_pf_ws.sorted_w    = ws->sorted_w;
+        g_prealloc_moe_pf_ws.h_qs        = ws->h_qs;
+        g_prealloc_moe_pf_ws.h_d         = static_cast<__half*>(ws->h_d);
+        g_prealloc_moe_pf_ws.h_sum16     = static_cast<__half2*>(ws->h_sum16);
+        g_prealloc_moe_pf_ws.partial_out = ws->partial_out;
+    } else {
+        g_prealloc_dedup_tbl     = nullptr;
+        g_prealloc_router_logits = nullptr;
+        g_prealloc_router_cap    = 0;
+        g_prealloc_moe_pf_ws     = {};
+    }
+}
+
 static MoePrefillGpuWs& get_moe_prefill_ws(int32_t P, int32_t max_tiles, int32_t I, int32_t H) {
+    if (g_prealloc_moe_pf_ws.partial_out
+        && P <= g_prealloc_moe_pf_ws.cap_pairs
+        && max_tiles <= g_prealloc_moe_pf_ws.cap_tiles
+        && H <= g_prealloc_moe_pf_ws.cap_H)
+    {
+        return g_prealloc_moe_pf_ws;
+    }
     static MoePrefillGpuWs ws;
     if (P > ws.cap_pairs || max_tiles > ws.cap_tiles || H > ws.cap_H) {
         if (ws.tile_meta)   (void)hipFree(ws.tile_meta);

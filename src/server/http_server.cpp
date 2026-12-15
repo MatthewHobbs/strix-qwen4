@@ -21,6 +21,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -62,7 +63,7 @@ struct JsonValue {
     bool is_arr()  const { return type == J_ARR; }
     bool is_obj()  const { return type == J_OBJ; }
 
-    const JsonValue* get(const std::string& key) const {
+    const JsonValue* get(std::string_view key) const {
         if (type != J_OBJ) return nullptr;
         for (size_t i = 0; i < obj_keys.size(); ++i) {
             if (obj_keys[i] == key) return &obj_vals[i];
@@ -70,25 +71,23 @@ struct JsonValue {
         return nullptr;
     }
 
-    static std::string escape_str(const std::string& s) {
-        std::string out;
-        out.reserve(s.size() + 8);
+    static void append_escaped(std::string& out, std::string_view s) {
         out.push_back('"');
         for (size_t i = 0; i < s.size(); ++i) {
             unsigned char c = (unsigned char)s[i];
             switch (c) {
-                case '"':  out += "\\\""; break;
-                case '\\': out += "\\\\"; break;
-                case '\b': out += "\\b";  break;
-                case '\f': out += "\\f";  break;
-                case '\n': out += "\\n";  break;
-                case '\r': out += "\\r";  break;
-                case '\t': out += "\\t";  break;
+                case '"':  out.append("\\\"", 2); break;
+                case '\\': out.append("\\\\", 2); break;
+                case '\b': out.append("\\b", 2);  break;
+                case '\f': out.append("\\f", 2);  break;
+                case '\n': out.append("\\n", 2);  break;
+                case '\r': out.append("\\r", 2);  break;
+                case '\t': out.append("\\t", 2);  break;
                 default:
                     if (c < 0x20) {
                         char buf[8];
                         snprintf(buf, sizeof(buf), "\\u%04x", (unsigned int)c);
-                        out += buf;
+                        out.append(buf, 6);
                     } else {
                         out.push_back((char)c);
                     }
@@ -96,6 +95,12 @@ struct JsonValue {
             }
         }
         out.push_back('"');
+    }
+
+    static std::string escape_str(std::string_view s) {
+        std::string out;
+        out.reserve(s.size() + 8);
+        append_escaped(out, s);
         return out;
     }
 
@@ -319,8 +324,8 @@ static bool parse_json(const std::string& src, JsonValue& out) {
 // ============================================================================
 // UTF-8 Streaming Helper (holds incomplete trailing multi-byte sequence!)
 // ============================================================================
-static std::string pop_valid_utf8_prefix(std::string& pending) {
-    if (pending.empty()) return "";
+static size_t valid_utf8_prefix_len(std::string_view pending) {
+    if (pending.empty()) return 0;
     size_t n = pending.size();
     size_t valid_end = n;
     // Check last up to 3 bytes for an incomplete UTF-8 lead sequence
@@ -336,10 +341,7 @@ static std::string pop_valid_utf8_prefix(std::string& pending) {
         }
         break;
     }
-    if (valid_end == 0) return "";
-    std::string out = pending.substr(0, valid_end);
-    pending.erase(0, valid_end);
-    return out;
+    return valid_end;
 }
 
 static std::string trim_ws(const std::string& s) {
@@ -648,7 +650,7 @@ static std::vector<int32_t> build_qwen4_prompt_ids(
 
     std::vector<int32_t> ids;
     ids.reserve(4096);
-    auto push_plain = [&](const std::string& s) {
+    auto push_plain = [&](std::string_view s) {
         tok.encode_append(s, ids, /*allow_special=*/false);
     };
 
@@ -789,9 +791,9 @@ static std::vector<int32_t> build_qwen4_prompt_ids(
                 std::string txt = render_msg_content(cv);
                 size_t rem_pos = txt.find("<system-reminder>");
                 if (rem_pos != std::string::npos && rem_pos > 0) {
-                    push_plain(txt.substr(0, rem_pos));
+                    push_plain(std::string_view(txt.data(), rem_pos));
                     out_hints.push_back({(int32_t)ids.size(), false});
-                    push_plain(txt.substr(rem_pos));
+                    push_plain(std::string_view(txt.data() + rem_pos, txt.size() - rem_pos));
                 } else {
                     push_plain(txt);
                 }
@@ -1076,15 +1078,38 @@ static void handle_chat_completions(
     bool client_alive = true;
     bool sent_role = false;
 
-    auto send_sse_delta = [&](const std::string& delta_fields, const char* finish_reason = nullptr) -> bool {
+    // Precompute fixed SSE envelope prefix once per request & reuse one buffer (0 allocs/token!)
+    const std::string sse_prefix = "data: {\"id\":" + JsonValue::escape_str(comp_id)
+        + ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created_ts)
+        + ",\"model\":" + JsonValue::escape_str(req_model)
+        + ",\"choices\":[{\"index\":0,\"delta\":{";
+    std::string sse_buf;
+    sse_buf.reserve(sse_prefix.size() + 256);
+
+    auto send_sse_delta = [&](std::string_view delta_fields, const char* finish_reason = nullptr) -> bool {
         if (!stream) return true;
-        std::string chunk = "data: {\"id\":" + JsonValue::escape_str(comp_id)
-            + ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created_ts)
-            + ",\"model\":" + JsonValue::escape_str(req_model)
-            + ",\"choices\":[{\"index\":0,\"delta\":{" + delta_fields + "},\"finish_reason\":"
-            + (finish_reason ? JsonValue::escape_str(finish_reason) : std::string("null"))
-            + "}]}\n\n";
-        if (!send_all(client_fd, chunk)) {
+        sse_buf.clear();
+        sse_buf.append(sse_prefix);
+        sse_buf.append(delta_fields);
+        sse_buf.append("},\"finish_reason\":");
+        if (finish_reason) JsonValue::append_escaped(sse_buf, finish_reason);
+        else sse_buf.append("null");
+        sse_buf.append("}]}\n\n");
+        if (!send_all(client_fd, sse_buf)) {
+            client_alive = false;
+            return false;
+        }
+        return true;
+    };
+
+    auto send_sse_text_field = [&](std::string_view key_colon, std::string_view text) -> bool {
+        if (!stream) return true;
+        sse_buf.clear();
+        sse_buf.append(sse_prefix);
+        sse_buf.append(key_colon);
+        JsonValue::append_escaped(sse_buf, text);
+        sse_buf.append("},\"finish_reason\":null}]}\n\n");
+        if (!send_all(client_fd, sse_buf)) {
             client_alive = false;
             return false;
         }
@@ -1116,16 +1141,16 @@ static void handle_chat_completions(
     const int32_t TC_S    = tok.tool_call_start_id();
     const int32_t TC_E    = tok.tool_call_end_id();
 
-    auto emit_reasoning = [&](const std::string& s) {
+    auto emit_reasoning = [&](std::string_view s) {
         if (s.empty()) return;
-        if (stream) send_sse_delta("\"reasoning_content\":" + JsonValue::escape_str(s));
-        else acc_reasoning += s;
+        if (stream) send_sse_text_field("\"reasoning_content\":", s);
+        else acc_reasoning.append(s.data(), s.size());
     };
 
-    auto emit_content = [&](const std::string& s) {
+    auto emit_content = [&](std::string_view s) {
         if (s.empty()) return;
-        if (stream) send_sse_delta("\"content\":" + JsonValue::escape_str(s));
-        else acc_content += s;
+        if (stream) send_sse_text_field("\"content\":", s);
+        else acc_content.append(s.data(), s.size());
     };
 
     auto emit_tool_call = [&](const std::string& raw_tc_body) {
@@ -1157,18 +1182,18 @@ static void handle_chat_completions(
                 if (p != std::string::npos && p < earliest) earliest = p;
             }
             if (earliest != std::string::npos) {
-                if (earliest > 0) emit_content(content_hold.substr(0, earliest));
+                if (earliest > 0) emit_content(std::string_view(content_hold.data(), earliest));
                 content_hold.clear();
                 hit_stop_seq = true;
                 return;
             }
         }
         // Check literal text <tool_call> fallback
-        static const std::string kTcOpen = "<tool_call>";
+        static constexpr std::string_view kTcOpen = "<tool_call>";
         size_t tc_pos = content_hold.find(kTcOpen);
         if (tc_pos != std::string::npos) {
-            if (tc_pos > 0) emit_content(content_hold.substr(0, tc_pos));
-            tool_buf = content_hold.substr(tc_pos + kTcOpen.size());
+            if (tc_pos > 0) emit_content(std::string_view(content_hold.data(), tc_pos));
+            tool_buf.assign(content_hold, tc_pos + kTcOpen.size(), std::string::npos);
             content_hold.clear();
             state = ST_TOOL_CALL;
             return;
@@ -1178,17 +1203,17 @@ static void handle_chat_completions(
             content_hold.clear();
             return;
         }
-        // Keep a tiny suffix only if it could be a prefix of <tool_call> or a stop sequence
+        // Keep a tiny suffix only if it could be a prefix of <tool_call> or a stop sequence (0 allocs!)
         size_t keep = 0;
         size_t max_check = std::max(kTcOpen.size() - 1, max_stop_len > 0 ? max_stop_len - 1 : 0);
         if (max_check > 0) {
             size_t limit = std::min(max_check, content_hold.size());
             for (size_t k = limit; k >= 1; --k) {
-                std::string suf = content_hold.substr(content_hold.size() - k);
+                std::string_view suf(content_hold.data() + content_hold.size() - k, k);
                 bool matches = (k < kTcOpen.size() && kTcOpen.compare(0, k, suf) == 0);
                 if (!matches) {
                     for (const auto& seq : stop_seqs) {
-                        if (k < seq.size() && seq.compare(0, k, suf) == 0) { matches = true; break; }
+                        if (k < seq.size() && std::string_view(seq.data(), k) == suf) { matches = true; break; }
                     }
                 }
                 if (matches) { keep = k; break; }
@@ -1196,8 +1221,9 @@ static void handle_chat_completions(
         }
         if (content_hold.size() > keep) {
             size_t emit_n = content_hold.size() - keep;
-            emit_content(content_hold.substr(0, emit_n));
-            content_hold.erase(0, emit_n);
+            emit_content(std::string_view(content_hold.data(), emit_n));
+            if (keep == 0) content_hold.clear();
+            else content_hold.erase(0, emit_n);
         }
     };
 
@@ -1238,9 +1264,9 @@ static void handle_chat_completions(
             return client_alive;
         }
 
-        std::string piece = tok.decode_token(tok_id);
+        const std::string& piece = tok.decode_token_ref(tok_id);
         if (state == ST_TOOL_CALL) {
-            tool_buf += piece;
+            tool_buf.append(piece);
             // Fallback check for literal </tool_call> text
             size_t close_pos = tool_buf.find("</tool_call>");
             if (close_pos != std::string::npos) {
@@ -1254,16 +1280,19 @@ static void handle_chat_completions(
             return client_alive && !hit_stop_seq;
         }
 
-        utf8_pending += piece;
-        std::string valid = pop_valid_utf8_prefix(utf8_pending);
-        if (valid.empty()) return client_alive;
+        utf8_pending.append(piece);
+        size_t valid_len = valid_utf8_prefix_len(utf8_pending);
+        if (valid_len == 0) return client_alive;
 
+        std::string_view valid(utf8_pending.data(), valid_len);
         if (state == ST_THINK) {
             emit_reasoning(valid);
         } else {
-            content_hold += valid;
+            content_hold.append(valid.data(), valid.size());
             flush_content_hold(false);
         }
+        if (valid_len == utf8_pending.size()) utf8_pending.clear();
+        else utf8_pending.erase(0, valid_len);
         return client_alive && !hit_stop_seq;
     };
 

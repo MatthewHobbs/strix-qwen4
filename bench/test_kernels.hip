@@ -249,6 +249,7 @@ static bool test_gated_deltanet(GpuArena& arena, hipStream_t stream) {
     for (auto& v : h_a)    v = -std::exp(udist(rng));
     for (auto& v : h_dt)   v = udist(rng);
     for (auto& v : h_norm) v = 1.0f + 0.1f * udist(rng);
+    for (auto& v : h_cstate) v = udist(rng); // non-zero initial conv state (SoA [3, conv_dim] on GPU!)
 
     // CPU exact reference
     std::vector<float> ref_conv_out(M * conv_dim, 0.0f);
@@ -256,9 +257,9 @@ static bool test_gated_deltanet(GpuArena& arena, hipStream_t stream) {
     for (int t = 0; t < M; ++t) {
         for (int c = 0; c < conv_dim; ++c) {
             float x = h_qkvz[t * 12288 + c];
-            float y = ref_silu(cs[c*3+0]*h_cw[c*4+0] + cs[c*3+1]*h_cw[c*4+1] + cs[c*3+2]*h_cw[c*4+2] + x*h_cw[c*4+3]);
+            float y = ref_silu(cs[0 * conv_dim + c]*h_cw[c*4+0] + cs[1 * conv_dim + c]*h_cw[c*4+1] + cs[2 * conv_dim + c]*h_cw[c*4+2] + x*h_cw[c*4+3]);
             ref_conv_out[t * conv_dim + c] = y;
-            cs[c*3+0] = cs[c*3+1]; cs[c*3+1] = cs[c*3+2]; cs[c*3+2] = x;
+            cs[0 * conv_dim + c] = cs[1 * conv_dim + c]; cs[1 * conv_dim + c] = cs[2 * conv_dim + c]; cs[2 * conv_dim + c] = x;
         }
     }
     std::vector<float> S(nv * hd * hd, 0.0f);
@@ -333,7 +334,7 @@ static bool test_gated_deltanet(GpuArena& arena, hipStream_t stream) {
     HIP_CHECK(hipMemcpy(d_a,    h_a.data(),    nv*4,            hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(d_dt,   h_dt.data(),   nv*4,            hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(d_norm, h_norm.data(), hd*4,            hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemset(d_cs0, 0, conv_dim*3*4));
+    HIP_CHECK(hipMemcpy(d_cs0, h_cstate.data(), conv_dim*3*4, hipMemcpyHostToDevice));
     HIP_CHECK(hipMemset(d_s0,  0, nv*hd*hd*4));
 
     launch_gdn_pre_conv_norm(d_qkvz, d_ba, d_cw, d_a, d_dt, d_cs0, d_cs1, d_q, d_k, d_v, d_z, d_beta, d_dec, M, nk, nv, hd, eps, stream);
@@ -360,6 +361,35 @@ static bool test_gated_deltanet(GpuArena& arena, hipStream_t stream) {
             }
         }
     }
+
+    // Verify batched GDN replay + in-place SoA conv_state_rewind_batched (non-zero init conv state!)
+    float* d_s_bat = (float*)arena.alloc(nv * hd * hd * 4);
+    float* d_cs_bat = (float*)arena.alloc(conv_dim * 3 * 4);
+    GdnReplayLayerDesc* d_desc = (GdnReplayLayerDesc*)arena.alloc(sizeof(GdnReplayLayerDesc));
+    HIP_CHECK(hipMemset(d_s_bat, 0, nv * hd * hd * 4));
+    std::vector<float> init_cs_soa(conv_dim * 3);
+    for (size_t i = 0; i < init_cs_soa.size(); ++i) init_cs_soa[i] = udist(rng);
+    HIP_CHECK(hipMemcpy(d_cs_bat, init_cs_soa.data(), init_cs_soa.size() * 4, hipMemcpyHostToDevice));
+    GdnReplayLayerDesc h_desc{};
+    h_desc.replay_k = d_k; h_desc.replay_v = d_v; h_desc.replay_beta = d_beta;
+    h_desc.replay_decay = d_dec; h_desc.replay_qkvz = d_qkvz;
+    h_desc.gdn_state = d_s_bat; h_desc.conv_state = d_cs_bat;
+    HIP_CHECK(hipMemcpy(d_desc, &h_desc, sizeof(h_desc), hipMemcpyHostToDevice));
+    launch_gdn_state_replay_batched(d_desc, 1, 2, nk, nv, hd, stream);
+    launch_conv_state_rewind_batched(d_desc, 1, 2, conv_dim, 12288, 3, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    std::vector<float> got_s_bat(nv * hd * hd), got_cs_bat(conv_dim * 3);
+    HIP_CHECK(hipMemcpy(got_s_bat.data(), d_s_bat, got_s_bat.size() * 4, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(got_cs_bat.data(), d_cs_bat, got_cs_bat.size() * 4, hipMemcpyDeviceToHost));
+    for (size_t i = 0; i < got_s2.size(); ++i) max_s_err = std::max(max_s_err, std::fabs(got_s_bat[i] - got_s2[i]));
+    float max_cs_err = 0.0f;
+    // After n_accept=2 with hist_len=3: slot 0 = old slot 2, slot 1 = qkvz[0], slot 2 = qkvz[1]
+    for (int c = 0; c < conv_dim; ++c) {
+        max_cs_err = std::max(max_cs_err, std::fabs(got_cs_bat[0 * conv_dim + c] - init_cs_soa[2 * conv_dim + c]));
+        max_cs_err = std::max(max_cs_err, std::fabs(got_cs_bat[1 * conv_dim + c] - h_qkvz[0 * 12288 + c]));
+        max_cs_err = std::max(max_cs_err, std::fabs(got_cs_bat[2 * conv_dim + c] - h_qkvz[1 * 12288 + c]));
+    }
+    max_s_err = std::max(max_s_err, max_cs_err);
 
     // Benchmark 30-layer equivalent GDN throughput at M=1 and M=4!
     auto bench_gdn = [&](int Mb) -> float {
