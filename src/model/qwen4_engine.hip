@@ -2139,7 +2139,10 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
         int32_t mtp_sync_toks[16];
 
         while ((int32_t)generated.size() < max_new_tokens && seq_pos_ + 3 < cfg_.max_context) {
-            const int32_t step_max_k = std::min(K, std::max(1, cfg_.max_context - seq_pos_ - 3));
+            // The verifier supplies the bonus token. Never draft past the output budget.
+            const int32_t remaining = max_new_tokens - static_cast<int32_t>(generated.size());
+            const int32_t step_max_k = std::min({K, std::max(1, remaining - 1),
+                                                 std::max(1, cfg_.max_context - seq_pos_ - 3)});
             double td0 = now_ms();
             int32_t vb_len = 0;
             verify_batch[vb_len++] = next_tok;
