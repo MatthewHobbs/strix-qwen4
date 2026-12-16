@@ -57,3 +57,6 @@ target_link_libraries(profile_breakdown PRIVATE strix_core)
 # Model-backed regression checks (requires the local GGUF weights).
 add_executable(test_inference bench/test_inference.cpp)
 target_link_libraries(test_inference PRIVATE strix_core)
+
+add_executable(bench_indexer bench/bench_indexer.cpp)
+target_link_libraries(bench_indexer PRIVATE strix_core)
