@@ -29,9 +29,11 @@ Zero external inference frameworks (no llama.cpp, vLLM, SGLang, PyTorch, or Vulk
 
 ## Verified Silicon Benchmarks (`AMD Ryzen AI Max+ 395`, `gfx1151`)
 
-See [GPU decode experiments](docs/GPU_PERFORMANCE.md) for the latest raw, sampled and sparse indexer measurements.
+The tables below predate the tokenizer update. Newer paired measurements are available in the following reports, most recent first.
 
-See [current paired measurements and cache tests](docs/PERFORMANCE.md) for the updated tokenizer. The figures below predate that change.
+* [Memory traffic, kernel fusion and GPU sampling](docs/TRAFFIC_AND_SAMPLING.md)
+* [GPU decode and sparse indexer experiments](docs/GPU_PERFORMANCE.md)
+* [Prompt handling, speculation and cache tests](docs/PERFORMANCE.md)
 
 Measured on **Qwen4-35B-A3B `UD-Q4_K_XL`** + 20B Engram (`24.67 GB` GPU weights lossless; 100% bit-exact greedy FNV-1a hash parity verified between `--mtp 0` and `--mtp auto` on all 6 workloads):
 
