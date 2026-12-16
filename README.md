@@ -86,6 +86,24 @@ Run the kernel unit tests & micro-benchmarks:
 
 ## Usage
 
+### Local HIGGS launcher
+
+With the engine built and both UD-Q4_K_XL shards in
+`~/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/`, run `./run-qwen4.sh`.
+To use `qwen4` from any working directory, symlink the script into your PATH.
+
+```bash
+mkdir -p ~/.local/bin
+ln -s "$PWD/run-qwen4.sh" ~/.local/bin/qwen4
+```
+
+Wait for `Listening` and connect an OpenAI-compatible Chat Completions client
+to `http://127.0.0.1:8080/v1` using `qwen4-35b-a3b`. The launcher enables
+HIGGS, automatic MTP, embedding warmup, a 262,144-token context and a 12 GiB
+prefix cache. The server selects sampling defaults from the request's thinking
+mode. Press Ctrl+C to stop. To use another port, run `QWEN4_PORT=8081 qwen4`
+and change the client URL to match.
+
 ### 1. OpenAI-Compatible Server (Recommended for Coding Agents like `omp`)
 
 ```bash
