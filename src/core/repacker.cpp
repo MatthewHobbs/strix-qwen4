@@ -436,6 +436,38 @@ static inline void quantize_sq4h_block32(const float x_in[32], uint8_t out_qs[16
     pack_nibbles_32(q, out_qs);
 }
 
+// For small batches use a 10-bit dictionary of exact FP16 scale bit patterns.
+// Keep ordinary scales for WMMA and wider verification, whose throughput is
+// limited by the extra lookup. Reuse the already uploaded payload's staging area.
+static void pack_decode_scales(WeightMatrix& w, WeightPool& pool, const uint16_t* scales,
+                               uint8_t* staging) {
+    constexpr int capacity = 1024;
+    const size_t n = (size_t)w.N * (w.K / 32);
+    std::vector<uint16_t> index(65536, UINT16_MAX);
+    uint8_t* high = staging + n;
+    uint8_t* dictionary = high + n / 4;
+    int count = 0;
+    for (size_t i = 0; i < n; i += 4) {
+        uint8_t upper = 0;
+        for (int j = 0; j < 4; ++j) {
+            uint16_t bits = scales[i + j];
+            uint16_t& code = index[bits];
+            if (code == UINT16_MAX) {
+                if (count == capacity) return;
+                code = count++;
+                std::memcpy(dictionary + 2 * code, &bits, sizeof(bits));
+            }
+            staging[i + j] = static_cast<uint8_t>(code);
+            upper |= (code >> 8) << (2 * j);
+        }
+        high[i / 4] = upper;
+    }
+    const size_t size = n + n / 4 + 2 * count;
+    w.qh = upload_raw_to_gpu(staging, size, pool);
+    w.d_super = static_cast<uint8_t*>(w.qh) + n + n / 4;
+    w.total_bytes += size;
+}
+
 // ============================================================================
 // Main Parallel Repacker: GGUF -> gfx1151 Native WeightMatrix
 // ============================================================================
@@ -552,6 +584,9 @@ WeightMatrix repack_tensor_to_gpu(
         wm.stride_qs     = (size_t)wm.N * wm.K;
         wm.stride_scales = (size_t)wm.N * n_groups32 * 2;
         wm.total_bytes   = qs_bytes + sc_bytes;
+        if (wm.E == 1 && wm.N == 12288 && wm.K == 2048) {
+            pack_decode_scales(wm, pool, h_sc, stg);
+        }
         return wm;
     }
 

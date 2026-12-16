@@ -98,7 +98,7 @@ __global__ void gemv_sq8_k256_hw_kernel(
 //  - SQ4A/SQ5A/SQ6: 1 lane/group + power-of-2 channel swizzle!
 //  - WAVES_PER_ROW in {1, 2, 4}: split-K with zero atomics (235 GB/s peak!).
 // ============================================================================
-template <WeightFormat FMT, int M_BATCH, int WAVES_PER_ROW>
+template <WeightFormat FMT, int M_BATCH, int WAVES_PER_ROW, bool Dictionary = false>
 __global__ void gemv_dot4_g1_kernel(
     const void*     __restrict__ w_qs,
     const void*     __restrict__ w_qh,
@@ -139,6 +139,15 @@ __global__ void gemv_dot4_g1_kernel(
         const uint4*  w_row = reinterpret_cast<const uint4*>(w_qs) + (size_t)row * x_u4_stride;
         const __half* s_row = reinterpret_cast<const __half*>(w_sc) + (size_t)row * n_groups;
 
+        auto get_scale = [&](int g) __attribute__((always_inline)) {
+            if constexpr (!Dictionary) return __half2float(s_row[g]);
+            const int idx = row * n_groups + g;
+            const uint8_t* codes = static_cast<const uint8_t*>(w_qh);
+            unsigned hi = codes[N * n_groups + idx / 4];
+            unsigned id = codes[idx] | (((hi >> (2 * (idx & 3))) & 3u) << 8);
+            return __half2float(static_cast<const __half*>(w_ds)[id]);
+        };
+
         // Zero-branch power-of-2 channel swizzle (breaks 2KB/4KB/8KB DRAM/MALL bank camping!)
         const bool    pow2_u4 = (x_u4_stride & (x_u4_stride - 1)) == 0;
         const int32_t swz     = pow2_u4 ? (((row & 7) << 5) & (x_u4_stride - 1)) : 0;
@@ -148,7 +157,7 @@ __global__ void gemv_dot4_g1_kernel(
             int32_t idx = (i + swz) & smask;
             uint4   w   = w_row[idx];
             int32_t g   = idx >> 1;
-            float   wsc = __half2float(s_row[g]);
+            float   wsc = get_scale(g);
 
             #pragma unroll
             for (int t = 0; t < M_BATCH; t += 2) {
@@ -190,8 +199,8 @@ __global__ void gemv_dot4_g1_kernel(
                 uint4   w1   = w_row[i1];
                 int32_t g0   = i0 >> 1;
                 int32_t g1   = i1 >> 1;
-                float   wsc0 = __half2float(s_row[g0]);
-                float   wsc1 = __half2float(s_row[g1]);
+                float   wsc0 = get_scale(g0);
+                float   wsc1 = get_scale(g1);
 
                 #pragma unroll
                 for (int t = 0; t < M_BATCH; ++t) {
@@ -796,6 +805,16 @@ static void dispatch_gemv_fmt(
         auto launch_m = [&](auto m_tag) {
             constexpr int MB = decltype(m_tag)::value;
             if constexpr (FMT == WeightFormat::SQ8_G32) {
+                // The SQ8 side table is present only for the GDN input projection.
+                if constexpr (MB <= 4) {
+                    if (split_k2 && w_qh && w_ds) {
+                        hipLaunchKernelGGL(
+                            (gemv_dot4_g1_kernel<FMT, MB, 2, true>),
+                            dim3(N), dim3(64), 0, stream,
+                            w_qs, w_qh, w_sc, w_ds, x_u4, x_d, x_s, Y, N, K, m_off, m_act, scale_out, accumulate);
+                        return;
+                    }
+                }
                 if (use_hw_k256) {
                     int32_t grid = (N + 15) >> 4; // 256 threads = 16 rows/block (16 lanes/row!)
                     hipLaunchKernelGGL(
