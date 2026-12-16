@@ -413,6 +413,10 @@ __device__ __forceinline__ void block_reduce_max_tid(
     __syncthreads();
 }
 
+// Keep local arrays inside each kernel. Passing them to an inlined helper
+// caused a large regression on gfx1151. A fixed candidate count keeps each thread's scores and IDs in registers.
+// The draft head typically needs only three slots, the target needs sixteen.
+template<int MAX_LOC>
 __global__ void topk_stage1_kernel(
     const float*   __restrict__ logits,
     float*         __restrict__ part_vals, // [M * TOPK_STAGE1_BLOCKS * K]
@@ -425,7 +429,6 @@ __global__ void topk_stage1_kernel(
     float repetition_penalty,
     int32_t M, int32_t V, int32_t K)
 {
-    constexpr int32_t MAX_LOC = 16;
     const int32_t m   = blockIdx.y;
     const int32_t bid = blockIdx.x;
     const int32_t tid = threadIdx.x; // 0..255
@@ -439,13 +442,17 @@ __global__ void topk_stage1_kernel(
 
     float   loc_v[MAX_LOC];
     int32_t loc_i[MAX_LOC];
-    int32_t cnt = 0;
 
     float   cur_v = -FLT_MAX;
     int32_t cur_i = INT32_MAX;
     int32_t cur_s = -1;
 
-    for (int32_t idx = base_tid; idx < V && cnt < MAX_LOC; idx += stride) {
+    #pragma unroll
+    for (int cnt = 0; cnt < MAX_LOC; ++cnt) {
+        int idx = base_tid + cnt * stride;
+        loc_v[cnt] = -FLT_MAX;
+        loc_i[cnt] = INT32_MAX;
+        if (idx >= V) continue;
         int32_t real_id = row_ids ? row_ids[idx] : idx;
         float v = row[idx];
         if (apply_pen) {
@@ -471,7 +478,6 @@ __global__ void topk_stage1_kernel(
             cur_i = real_id;
             cur_s = cnt;
         }
-        cnt++;
     }
 
     __shared__ float   s_v[8];
@@ -487,12 +493,13 @@ __global__ void topk_stage1_kernel(
             part_ids [out_base + r] = win_i;
         }
         if (tid == win_t && cur_s >= 0) {
-            loc_v[cur_s] = -FLT_MAX;
-            loc_i[cur_s] = INT32_MAX;
+            const int old = cur_s;
             cur_v = -FLT_MAX;
             cur_i = INT32_MAX;
             cur_s = -1;
-            for (int32_t s = 0; s < cnt; ++s) {
+            #pragma unroll
+            for (int32_t s = 0; s < MAX_LOC; ++s) {
+                if (old == s) { loc_v[s] = -FLT_MAX; loc_i[s] = INT32_MAX; }
                 if (topk_better(loc_v[s], loc_i[s], cur_v, cur_i)) {
                     cur_v = loc_v[s];
                     cur_i = loc_i[s];
@@ -503,6 +510,7 @@ __global__ void topk_stage1_kernel(
     }
 }
 
+template<int MAX_LOC>
 __global__ void topk_stage2_kernel(
     const float*   __restrict__ part_vals, // [M * TOPK_STAGE1_BLOCKS * K]
     const int32_t* __restrict__ part_ids,
@@ -510,7 +518,6 @@ __global__ void topk_stage2_kernel(
     int32_t*       __restrict__ out_ids,   // [M * K]
     int32_t M, int32_t K)
 {
-    constexpr int32_t MAX_LOC = 16;
     const int32_t m   = blockIdx.x;
     const int32_t tid = threadIdx.x; // 0..255
     if (m >= M) return;
@@ -521,13 +528,17 @@ __global__ void topk_stage2_kernel(
 
     float   loc_v[MAX_LOC];
     int32_t loc_i[MAX_LOC];
-    int32_t cnt = 0;
 
     float   cur_v = -FLT_MAX;
     int32_t cur_i = INT32_MAX;
     int32_t cur_s = -1;
 
-    for (int32_t idx = tid; idx < total && cnt < MAX_LOC; idx += 256) {
+    #pragma unroll
+    for (int cnt = 0; cnt < MAX_LOC; ++cnt) {
+        int idx = tid + cnt * 256;
+        loc_v[cnt] = -FLT_MAX;
+        loc_i[cnt] = INT32_MAX;
+        if (idx >= total) continue;
         float   v  = pv[idx];
         int32_t id = pi[idx];
         loc_v[cnt] = v;
@@ -537,7 +548,6 @@ __global__ void topk_stage2_kernel(
             cur_i = id;
             cur_s = cnt;
         }
-        cnt++;
     }
 
     __shared__ float   s_v[8];
@@ -553,12 +563,13 @@ __global__ void topk_stage2_kernel(
             out_ids [out_base + r] = win_i;
         }
         if (tid == win_t && cur_s >= 0) {
-            loc_v[cur_s] = -FLT_MAX;
-            loc_i[cur_s] = INT32_MAX;
+            const int old = cur_s;
             cur_v = -FLT_MAX;
             cur_i = INT32_MAX;
             cur_s = -1;
-            for (int32_t s = 0; s < cnt; ++s) {
+            #pragma unroll
+            for (int32_t s = 0; s < MAX_LOC; ++s) {
+                if (old == s) { loc_v[s] = -FLT_MAX; loc_i[s] = INT32_MAX; }
                 if (topk_better(loc_v[s], loc_i[s], cur_v, cur_i)) {
                     cur_v = loc_v[s];
                     cur_i = loc_i[s];
@@ -583,13 +594,20 @@ void launch_topk_logits_batch(
     float repetition_penalty)
 {
     int32_t keff = (K < 1) ? 1 : (K > TOPK_MAX_K ? TOPK_MAX_K : K);
-    hipLaunchKernelGGL(
-        topk_stage1_kernel, dim3(TOPK_STAGE1_BLOCKS, M), dim3(256), 0, stream,
-        logits, scratch_vals, scratch_ids, row_ids, seen_mask, batch_tokens,
-        n_batch_prefix, presence_penalty, repetition_penalty, M, V, keff);
-    hipLaunchKernelGGL(
-        topk_stage2_kernel, dim3(M), dim3(256), 0, stream,
-        scratch_vals, scratch_ids, out_vals, out_ids, M, keff);
+    auto stage1 = [&]<int Slots>() {
+        hipLaunchKernelGGL(topk_stage1_kernel<Slots>, dim3(TOPK_STAGE1_BLOCKS, M), dim3(256), 0, stream,
+            logits, scratch_vals, scratch_ids, row_ids, seen_mask, batch_tokens,
+            n_batch_prefix, presence_penalty, repetition_penalty, M, V, keff);
+    };
+    if (V <= 3 * TOPK_STAGE1_BLOCKS * 256) stage1.template operator()<3>();
+    else stage1.template operator()<16>();
+    if (keff * TOPK_STAGE1_BLOCKS <= 5 * 256) {
+        hipLaunchKernelGGL(topk_stage2_kernel<5>, dim3(M), dim3(256), 0, stream,
+                           scratch_vals, scratch_ids, out_vals, out_ids, M, keff);
+    } else {
+        hipLaunchKernelGGL(topk_stage2_kernel<16>, dim3(M), dim3(256), 0, stream,
+                           scratch_vals, scratch_ids, out_vals, out_ids, M, keff);
+    }
 }
 
 } // namespace strix

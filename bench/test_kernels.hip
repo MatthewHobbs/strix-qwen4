@@ -901,27 +901,30 @@ static bool test_qsa_split_kv(GpuArena& arena, hipStream_t stream) {
 // ============================================================================
 // Test 6: Exact 2-Stage GPU Top-K Logit Extractor + Fused Penalties (V=248320, M=7, K=20)
 // ============================================================================
-static bool test_topk_logits(GpuArena& arena, hipStream_t stream) {
-    printf("\n=== Test 6: Exact 2-Stage GPU Top-K Logits (V=248320, M=7, K=20, Presence Penalty) ===\n");
+static bool test_topk_logits(GpuArena& arena, hipStream_t stream, int V, int K, bool indexed) {
     std::mt19937 rng(2026);
     std::normal_distribution<float> ndist(0.0f, 3.0f);
 
-    const int32_t M = 7, V = 248320, K = 20;
+    const int32_t M = 7;
+    std::vector<int32_t> ids(V);
+    for (int i = 0; i < V; ++i) ids[i] = indexed ? V - 1 - i : i;
     const float pres_pen = 1.5f;
     std::vector<float> h_logits((size_t)M * V);
     for (auto& x : h_logits) x = ndist(rng);
     // Inject deliberate ties & extreme values across different blocks
     for (int m = 0; m < M; ++m) {
         h_logits[(size_t)m * V + 100]    = 18.5f;
-        h_logits[(size_t)m * V + 50000]  = 18.5f;
-        h_logits[(size_t)m * V + 248046] = 19.25f;
+        h_logits[(size_t)m * V + V / 2]  = 18.5f;
+        h_logits[(size_t)m * V + V - 2] = 19.25f;
     }
 
     std::vector<uint8_t> h_seen(V, 0);
-    h_seen[50000] = 1;
-    std::vector<int32_t> h_batch = { 248046, 100, 17, 42, 999, 12345, 77777 };
+    h_seen[ids[V / 2]] = 1;
+    std::vector<int32_t> h_batch = { ids[V - 2], ids[100], 17, 42, 999, 12345, 77777 };
 
     arena.reset();
+    int32_t* d_ids = indexed ? (int32_t*)arena.alloc(V * sizeof(int32_t)) : nullptr;
+    if (indexed) HIP_CHECK(hipMemcpy(d_ids, ids.data(), V * sizeof(int32_t), hipMemcpyHostToDevice));
     float*   d_logits = (float*)  arena.alloc((size_t)M * V * 4);
     float*   d_out_v  = (float*)  arena.alloc((size_t)M * K * 4);
     int32_t* d_out_i  = (int32_t*)arena.alloc((size_t)M * K * 4);
@@ -935,7 +938,7 @@ static bool test_topk_logits(GpuArena& arena, hipStream_t stream) {
     HIP_CHECK(hipMemcpy(d_batch,  h_batch.data(),  h_batch.size() * 4,  hipMemcpyHostToDevice));
 
     launch_topk_logits_batch(d_logits, d_out_v, d_out_i, d_scr_v, d_scr_i,
-                             M, V, K, stream, nullptr, d_seen, d_batch, M, pres_pen, 1.0f);
+                             M, V, K, stream, d_ids, d_seen, d_batch, M, pres_pen, 1.0f);
     HIP_CHECK(hipStreamSynchronize(stream));
 
     std::vector<float>   got_v((size_t)M * K);
@@ -948,10 +951,10 @@ static bool test_topk_logits(GpuArena& arena, hipStream_t stream) {
         std::vector<std::pair<float, int32_t>> ref(V);
         for (int i = 0; i < V; ++i) {
             float v = h_logits[(size_t)m * V + i];
-            bool seen = (h_seen[i] != 0);
-            for (int b = 0; b <= m; ++b) if (h_batch[b] == i) seen = true;
+            bool seen = (h_seen[ids[i]] != 0);
+            for (int b = 0; b <= m; ++b) if (h_batch[b] == ids[i]) seen = true;
             if (seen) v -= pres_pen;
-            ref[i] = {v, i};
+            ref[i] = {v, ids[i]};
         }
         std::partial_sort(ref.begin(), ref.begin() + K, ref.end(),
                           [](const auto& a, const auto& b) {
@@ -968,7 +971,7 @@ static bool test_topk_logits(GpuArena& arena, hipStream_t stream) {
     HIP_CHECK(hipEventRecord(e0, stream));
     for (int i = 0; i < 50; ++i) {
         launch_topk_logits_batch(d_logits, d_out_v, d_out_i, d_scr_v, d_scr_i,
-                                 M, V, K, stream, nullptr, d_seen, d_batch, M, pres_pen, 1.0f);
+                                 M, V, K, stream, d_ids, d_seen, d_batch, M, pres_pen, 1.0f);
     }
     HIP_CHECK(hipEventRecord(e1, stream)); HIP_CHECK(hipEventSynchronize(e1));
     float ms = 0; HIP_CHECK(hipEventElapsedTime(&ms, e0, e1));
@@ -976,8 +979,8 @@ static bool test_topk_logits(GpuArena& arena, hipStream_t stream) {
     ms /= 50.0f;
 
     bool pass = (mismatches == 0);
-    printf("  [%s] GPU Top-K (M=7, V=248320, K=20, pen=1.5): mismatches=%d | %.3f ms (%.1f us/row)\n",
-           pass ? "PASS" : "FAIL", mismatches, ms, ms * 1000.0f / M);
+    printf("  [%s] GPU Top-K (M=7, V=%d, K=%d, pen=1.5): mismatches=%d | %.3f ms (%.1f us/row)\n",
+           pass ? "PASS" : "FAIL", V, K, mismatches, ms, ms * 1000.0f / M);
     return pass;
 }
 
@@ -1080,7 +1083,11 @@ int main() {
     bool ok3 = test_ple_engram(arena, stream);
     bool ok4 = test_dflash2_kernels(arena, stream);
     bool ok5 = test_qsa_split_kv(arena, stream);
-    bool ok6 = test_topk_logits(arena, stream);
+    bool ok6 = test_topk_logits(arena, stream, 248320, 20, false);
+    ok6 &= test_topk_logits(arena, stream, 33792, 20, true);
+    ok6 &= test_topk_logits(arena, stream, 49152, 1, true);
+    ok6 &= test_topk_logits(arena, stream, 49153, 21, true);
+    ok6 &= test_topk_logits(arena, stream, 248320, 64, false);
     bool ok7 = test_higgs_hc_kernels(wp, arena, stream);
 
     HIP_CHECK(hipStreamDestroy(stream));
