@@ -1682,14 +1682,13 @@ std::vector<int32_t> Qwen4Engine::generate(
 // When the target and the first MTP draft continue an earlier passage,
 // propose its suffix in one pass. The target still verifies every token.
 static int lookup_continuation(const std::vector<int32_t>& history, int32_t root,
-                               int32_t draft, int32_t* out, int capacity) {
-    constexpr int min_match = 6;
+                               int32_t draft, int32_t* out, int capacity, int source_end, int min_match) {
     constexpr int max_match = 32;
     constexpr int window = 16384;
     const int end = static_cast<int>(history.size());
     int best = min_match - 1;
     int source = -1;
-    for (int i = end - 2; i >= std::max(min_match + 1, end - window); --i) {
+    for (int i = source_end - 2; i >= std::max(min_match + 1, source_end - window); --i) {
         if (history[i] != draft || history[i - 1] != root) continue;
         int n = 0;
         while (n < max_match && n < i - 1 && history[i - 2 - n] == history[end - 1 - n]) ++n;
@@ -1700,7 +1699,7 @@ static int lookup_continuation(const std::vector<int32_t>& history, int32_t root
         }
     }
     if (source < 0) return 0;
-    const int count = std::min(capacity, end - source);
+    const int count = std::min(capacity, source_end - source);
     std::copy_n(history.data() + source, count, out);
     return count;
 }
@@ -2156,7 +2155,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
 
             const int copied = adaptive_mtp && step_max_k > 1
                 ? lookup_continuation(committed_tokens_, next_tok, first_draft,
-                                      verify_batch + vb_len, step_max_k - 1) : 0;
+                                      verify_batch + vb_len, step_max_k - 1, seq_pos_, 6) : 0;
             vb_len += copied;
             for (int32_t s = 1; !copied && s < step_max_k; ++s) {
                 if (adaptive_mtp && p_cum < stop_prob) break;
@@ -2290,7 +2289,20 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
             float   p_cum  = first_conf * mtp_cal;
             const float stop_prob = std::clamp(3.35f * ema_tok_ms, 0.34f, 0.56f);
 
-            for (int32_t s = 1; s < step_max_k; ++s) {
+            // A history continuation is a point-mass proposal: q(x)=1 for
+            // the copied token. Keep the ordinary target acceptance and
+            // residual sampling path even when the source text looks certain.
+            const int copied = adaptive_mtp && first_conf == 1.0f && step_max_k > 1
+                ? lookup_continuation(committed_tokens_, next_tok, first_draft,
+                                      verify_batch + vb_len, step_max_k - 1, L, 24) : 0;
+            for (int s = 1; s <= copied; ++s) {
+                draft_dists[s].n = 1;
+                draft_dists[s].ids[0] = verify_batch[vb_len];
+                draft_dists[s].probs[0] = 1.0f;
+                // Consume one proposal draw just as the neural drafter would.
+                verify_batch[vb_len++] = sample_from_dist(draft_dists[s], rng, &draft_probs[s]);
+            }
+            for (int32_t s = 1; !copied && s < step_max_k; ++s) {
                 if (adaptive_mtp && p_cum < stop_prob) break;
                 forward_mtp(&prev_d, 1, h_cur, draft_pos, true, h_next,
                             nullptr, nullptr, topk_k, &sampling, tmp_topk_v, tmp_topk_i,
