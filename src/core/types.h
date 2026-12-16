@@ -62,6 +62,8 @@ struct WeightMatrix {
     int32_t N = 0;       // Output features (rows)
     int32_t K = 0;       // Input features (cols, multiple of 32 for SQ*)
 
+    // For SQ8 input projections only, qh holds optional low-byte and two-bit
+    // code planes and d_super points at their FP16 dictionary in the same slab.
     void* qs      = nullptr; // Main quantized payloads (int8 / u4 / f16 / f32)
     void* qh      = nullptr; // High bits (SQ5A: uint32_t[N, K/32], SQ6: uint32_t[N, K/16])
     void* scales  = nullptr; // Scales (SQ8: half[N,K/32], SQ4A/SQ5A: uint4[N,K/256], SQ6: int8_t[N,K/16])

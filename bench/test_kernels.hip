@@ -1171,6 +1171,85 @@ static bool test_indexer(GpuArena& arena, hipStream_t stream) {
     return pass;
 }
 
+// Compare the compressed and plain SQ8 paths on the same weight bytes.
+static bool test_scale_dictionary(WeightPool& pool, GpuArena& arena, hipStream_t stream) {
+    arena.reset();
+    constexpr int K = 2048, N = 12288, M = 5;
+    constexpr size_t groups = N * K / 32;
+    std::vector<uint8_t> raw(groups * 34);
+    std::mt19937 rng(103);
+    for (auto& b : raw) b = static_cast<uint8_t>(rng());
+    for (size_t g = 0; g < groups; ++g) {
+        const uint16_t bits = 0x1800 + (g < 1024 ? g : rng() % 1024);
+        std::memcpy(raw.data() + g * 34, &bits, sizeof(bits));
+    }
+    GgufTensorInfo t;
+    t.type = GgmlType::Q8_0;
+    t.n_dims = 2;
+    t.dims[0] = K;
+    t.dims[1] = N;
+    t.data = raw.data();
+    t.nbytes = raw.size();
+    WeightMatrix packed = repack_tensor_to_gpu(t, pool);
+    WeightMatrix plain = packed;
+    plain.qh = plain.d_super = nullptr;
+    bool pass = packed.qh && packed.d_super;
+    std::vector<float> x(M * K);
+    for (auto& f : x) f = (int(rng() % 8192) - 4096) / 4096.f;
+    auto* input = static_cast<float*>(arena.alloc(x.size() * sizeof(float)));
+    HIP_CHECK(hipMemcpy(input, x.data(), x.size() * sizeof(float), hipMemcpyHostToDevice));
+    ActQ8 q = make_act_q8(arena, M, K);
+    launch_quantize_act_q8(input, q, M, K, stream);
+    auto* output = static_cast<float*>(arena.alloc(M * N * sizeof(float)));
+    std::vector<float> ref(M * N), got(M * N);
+    for (int m = 1; m <= M; ++m) {
+        const size_t bytes = m * N * sizeof(float);
+        launch_linear(plain, q, input, output, m, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        HIP_CHECK(hipMemcpy(ref.data(), output, bytes, hipMemcpyDeviceToHost));
+        launch_linear(packed, q, input, output, m, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        HIP_CHECK(hipMemcpy(got.data(), output, bytes, hipMemcpyDeviceToHost));
+        pass &= std::memcmp(ref.data(), got.data(), bytes) == 0;
+    }
+    const uint16_t extra = 0x2000;
+    std::memcpy(raw.data() + 1024 * 34, &extra, sizeof(extra));
+    auto fallback = repack_tensor_to_gpu(t, pool);
+    pass &= !fallback.qh && !fallback.d_super;
+    printf("  [%s] SQ8 dictionary, 1024/1025 scales and M=1..5\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+static bool test_iq4_staging(GpuArena& arena, hipStream_t stream) {
+    arena.reset();
+    constexpr int rows = 7, H = 2048;
+    std::vector<uint8_t> packed(rows * H / 32 * 18);
+    std::mt19937 rng(777);
+    for (auto& c : packed) c = static_cast<uint8_t>(rng());
+    for (size_t offset = 0; offset < packed.size(); offset += 18) {
+        uint16_t bits = static_cast<uint16_t>(rng() % 0x3800);
+        if (offset % 36) bits |= 0x8000;
+        std::memcpy(&packed[offset], &bits, sizeof(bits));
+    }
+    std::vector<float> ref(rows * H), got(4 * rows * H);
+    dequant_gguf_row(GgmlType::IQ4_NL, packed.data(), ref.data(), rows * H);
+    auto* input = static_cast<uint8_t*>(arena.alloc(packed.size()));
+    auto* out = static_cast<float*>(arena.alloc(got.size() * sizeof(float)));
+    HIP_CHECK(hipMemcpy(input, packed.data(), packed.size(), hipMemcpyHostToDevice));
+    bool pass = true;
+    for (int copies : {1, 4}) {
+        if (copies == 1) launch_expand_iq4(input, out, rows * H, stream);
+        else launch_iq4_hc_init(input, out, rows, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        HIP_CHECK(hipMemcpy(got.data(), out, copies * rows * H * sizeof(float), hipMemcpyDeviceToHost));
+        for (int row = 0; row < rows * copies; ++row) {
+            pass &= std::memcmp(got.data() + row * H, ref.data() + row / copies * H, H * sizeof(float)) == 0;
+        }
+    }
+    printf("  [%s] IQ4_NL embedding expansion and four-stream initialization\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 int main() {
     hipStream_t stream;
     HIP_CHECK(hipStreamCreate(&stream));
@@ -1193,8 +1272,10 @@ int main() {
 
     bool ok8 = test_router_slots(arena, stream);
     bool ok9 = test_indexer(arena, stream);
+    bool ok10 = test_scale_dictionary(wp, arena, stream);
+    bool ok11 = test_iq4_staging(arena, stream);
     HIP_CHECK(hipStreamDestroy(stream));
-    bool all = ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9;
+    bool all = ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11;
     printf("\nOverall Kernel Verification: %s\n", all ? "ALL PASSED" : "FAILED");
     return all ? 0 : 1;
 }
