@@ -959,11 +959,14 @@ void Qwen4Engine::run_decoder_layer(
 
         launch_linear(lw.ssm_out, q8_4096_, buf_attn_out_, buf_sub_out_, M, stream_);
     } else {
+        const int32_t block_topk = cfg_.idx_budget / cfg_.idx_compress; // 512
+        const bool use_sparse = !start_pos_dev && (((start_pos + M) / cfg_.idx_compress) > block_topk);
         // QSA Full Attention + Incremental Indexer
         launch_linear(lw.attn_q,     q8_2048_, buf_mixed_, buf_qsa_qgate_, M, stream_);
         launch_linear(lw.attn_k,     q8_2048_, buf_mixed_, buf_qsa_k_,     M, stream_);
         launch_linear(lw.attn_v,     q8_2048_, buf_mixed_, buf_qsa_v_,     M, stream_);
-        launch_linear(lw.idx_q_proj, q8_2048_, buf_mixed_, buf_idx_q_raw_, M, stream_);
+        // Dense attention still needs cached index keys for future sparse steps.
+        if (use_sparse) launch_linear(lw.idx_q_proj, q8_2048_, buf_mixed_, buf_idx_q_raw_, M, stream_);
         launch_linear(lw.idx_k_proj, q8_2048_, buf_mixed_, buf_idx_k_,     M, stream_);
 
         launch_qsa_prep_and_pool(
@@ -973,11 +976,9 @@ void Qwen4Engine::run_decoder_layer(
             buf_idx_q_, lc.idx_k_raw, lc.idx_k_pool,
             start_pos, M,
             cfg_.num_q_heads, cfg_.num_kv_heads, cfg_.head_dim, cfg_.rope_dim,
-            cfg_.idx_n_heads, cfg_.idx_head_dim, cfg_.idx_compress,
+            use_sparse ? cfg_.idx_n_heads : 0, cfg_.idx_head_dim, cfg_.idx_compress,
             cfg_.rope_theta, cfg_.rms_norm_eps, stream_, start_pos_dev);
 
-        const int32_t block_topk = cfg_.idx_budget / cfg_.idx_compress; // 512
-        const bool use_sparse = !start_pos_dev && (((start_pos + M) / cfg_.idx_compress) > block_topk);
         if (use_sparse) {
             launch_qsa_indexer_select(
                 buf_idx_q_, lc.idx_k_pool, buf_idx_scores_, buf_idx_sel_, buf_idx_nsel_,
