@@ -36,7 +36,7 @@ static void profile_batch(Qwen4Engine& eng, int M, int start_pos, const char* la
     const int H = cfg.hidden_size;
 
     eng.gather_token_embeddings(toks, (float*)eng.zc_tok_emb_.host_ptr);
-    if (eng.ple_embd_src_) eng.gather_ple_engram(toks, (int32_t)eng.ple_tok_history_.size(), (float*)eng.zc_ple_emb_.host_ptr);
+    if (eng.ple_embd_src_) eng.gather_ple_engram(toks.data(), M, (int32_t)eng.ple_tok_history_.size());
 
     tm.start(st);
     (void)hipMemcpyAsync(eng.buf_sub_out_, eng.zc_tok_emb_.host_ptr, (size_t)M*H*4, hipMemcpyHostToDevice, st);
@@ -49,7 +49,7 @@ static void profile_batch(Qwen4Engine& eng, int M, int start_pos, const char* la
 
         if (lw.has_ple) {
             tm.start(st);
-            (void)hipMemcpyAsync(eng.buf_mixed_, eng.zc_ple_emb_.host_ptr, (size_t)M*H*4, hipMemcpyHostToDevice, st);
+            eng.stage_ple(M);
             const bool ple_needs_q8 = (lw.ple_key.fmt != WeightFormat::F16 && lw.ple_key.fmt != WeightFormat::F32)
                                    || (lw.ple_value.fmt != WeightFormat::F16 && lw.ple_value.fmt != WeightFormat::F32);
             if (ple_needs_q8) launch_quantize_act_q8(eng.buf_mixed_, eng.q8_2048_, M, H, st);

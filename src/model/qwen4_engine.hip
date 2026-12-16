@@ -1,5 +1,6 @@
 #include "model/qwen4_engine.h"
 #include "core/repacker.h"
+#include "core/iq4.h"
 #include "kernels/kernels.h"
 
 #include <algorithm>
@@ -714,7 +715,10 @@ void Qwen4Engine::allocate_caches_and_scratch() {
 
     // 3. Tiny Zero-Copy Pinned Staging Buffers (CPU <-> GPU with zero PCIe transfer!)
     zc_tok_emb_.alloc((size_t)max_b * H * sizeof(float));
-    zc_ple_emb_.alloc((size_t)max_b * H * sizeof(float));
+    if (ple_embd_src_) {
+        const size_t row = packed_ple() ? H / iq4_block_width * iq4_block_bytes : H * sizeof(float);
+        zc_ple_emb_.alloc(max_b * row);
+    }
     zc_argmax_ids_.alloc((size_t)max_v * sizeof(int32_t));
     zc_argmax_probs_.alloc((size_t)max_v * sizeof(float));
     zc_topk_vals_.alloc((size_t)max_v * TOPK_MAX_K * sizeof(float));
@@ -797,8 +801,24 @@ void Qwen4Engine::gather_token_embeddings(const int32_t* tokens, int32_t M, floa
 // Zero-Copy Host 20B Engram (PLE) N-Gram Hash + IQ4_NL Gather
 // Exact bit-for-bit match to Qwen4ExpTextNGramEmbedding (with EOS segment reset!)
 // ============================================================================
-void Qwen4Engine::gather_ple_engram(const int32_t* tokens, int32_t M, int32_t history_len, float* dst_host) {
+bool Qwen4Engine::packed_ple() const {
+    return ple_embd_src_ && ple_embd_src_->type == GgmlType::IQ4_NL &&
+           cfg_.ple_head_dim == 128 && cfg_.ple_n_heads() * 128 == cfg_.hidden_size;
+}
+
+void Qwen4Engine::stage_ple(int32_t M) {
+    if (packed_ple()) {
+        launch_expand_iq4(static_cast<const uint8_t*>(zc_ple_emb_.dev_ptr), buf_mixed_,
+                          M * cfg_.hidden_size, stream_);
+    } else {
+        HIP_CHECK(hipMemcpyAsync(buf_mixed_, zc_ple_emb_.host_ptr,
+                                 (size_t)M * cfg_.hidden_size * sizeof(float), hipMemcpyHostToDevice, stream_));
+    }
+}
+
+void Qwen4Engine::gather_ple_engram(const int32_t* tokens, int32_t M, int32_t history_len) {
     if (!ple_embd_src_ || M <= 0) return;
+    const bool packed = packed_ple();
     const int32_t ctx_len = cfg_.ple_ngram_size - 1; // 2
     const int32_t eos_id  = cfg_.ple_eos_token_id;
     const int32_t h_per_n = cfg_.ple_heads_ngram;    // 8
@@ -834,14 +854,24 @@ void Qwen4Engine::gather_ple_engram(const int32_t* tokens, int32_t M, int32_t hi
         uint64_t mix2 = ((uint64_t)(uint32_t)s0 * m0) ^ ((uint64_t)(uint32_t)s1 * m1);
         uint64_t mix3 = mix2 ^ ((uint64_t)(uint32_t)s2 * m2);
 
-        float* out_row = dst_host + (size_t)m * (n_heads * hd);
+        auto gather = [&](int head, int64_t index) {
+            const uint8_t* src = ple_embd_src_->data + (size_t)index * row_bytes;
+            const size_t row = (size_t)m * n_heads + head;
+            if (packed) {
+                constexpr size_t bytes = 128 / iq4_block_width * iq4_block_bytes;
+                std::memcpy(static_cast<uint8_t*>(zc_ple_emb_.host_ptr) + row * bytes, src, bytes);
+            } else {
+                auto* dst = static_cast<float*>(zc_ple_emb_.host_ptr) + row * hd;
+                dequant_gguf_row(ple_embd_src_->type, src, dst, hd);
+            }
+        };
         for (int32_t h = 0; h < h_per_n; ++h) {
             int64_t r2 = (int64_t)(mix2 % (uint64_t)cfg_.ple_head_vocab_sizes[h]) + cfg_.ple_head_offsets[h];
-            dequant_gguf_row(ple_embd_src_->type, ple_embd_src_->data + (size_t)r2 * row_bytes, out_row + h * hd, hd);
+            gather(h, r2);
 
             int32_t h3 = h_per_n + h;
             int64_t r3 = (int64_t)(mix3 % (uint64_t)cfg_.ple_head_vocab_sizes[h3]) + cfg_.ple_head_offsets[h3];
-            dequant_gguf_row(ple_embd_src_->type, ple_embd_src_->data + (size_t)r3 * row_bytes, out_row + h3 * hd, hd);
+            gather(h3, r3);
         }
     }
 }
@@ -894,7 +924,7 @@ void Qwen4Engine::run_decoder_layer(
     // 0. Optional PLE / Engram Injection (Layer 1 only! Modifies res_hc in-place!)
     //    Stage once into GPU-private buf_mixed_ so ple_key/ple_value (2560 WGs) hit MALL with zero Zen 5 L3 snooping!
     if (lw.has_ple) {
-        HIP_CHECK(hipMemcpyAsync(buf_mixed_, zc_ple_emb_.host_ptr, (size_t)M * H * sizeof(float), hipMemcpyHostToDevice, stream_));
+        stage_ple(M);
         const bool ple_needs_q8 = (lw.ple_key.fmt   != WeightFormat::F16 && lw.ple_key.fmt   != WeightFormat::F32)
                                || (lw.ple_value.fmt != WeightFormat::F16 && lw.ple_value.fmt != WeightFormat::F32);
         if (ple_needs_q8) {
@@ -1101,7 +1131,7 @@ int32_t Qwen4Engine::forward_backbone(
     // 1. Host zero-copy token + 20B Engram embedding gather (before GPU launch -> 100% L2/MALL coherent!)
     gather_token_embeddings(tokens, M, static_cast<float*>(zc_tok_emb_.host_ptr));
     if (ple_embd_src_) {
-        gather_ple_engram(tokens, M, (int32_t)ple_tok_history_.size(), static_cast<float*>(zc_ple_emb_.host_ptr));
+        gather_ple_engram(tokens, M, (int32_t)ple_tok_history_.size());
     }
     if (use_pen && n_batch_prefix > 0) {
         int32_t nb = std::min(n_batch_prefix, std::min(M, 16));

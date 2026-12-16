@@ -309,10 +309,9 @@ private:
     void gather_token_embeddings(const std::vector<int32_t>& tokens, float* dst_host) {
         gather_token_embeddings(tokens.data(), (int32_t)tokens.size(), dst_host);
     }
-    void gather_ple_engram(const int32_t* tokens, int32_t M, int32_t history_len, float* dst_host);
-    void gather_ple_engram(const std::vector<int32_t>& tokens, int32_t history_len, float* dst_host) {
-        gather_ple_engram(tokens.data(), (int32_t)tokens.size(), history_len, dst_host);
-    }
+    bool packed_ple() const;
+    void gather_ple_engram(const int32_t* tokens, int32_t M, int32_t history_len);
+    void stage_ple(int32_t M);
     void enqueue_output_head(const float* hidden, int rows, bool normalized,
                              int topk_k, const SamplingParams* penalties, int prefix);
     void run_hc_mix(
@@ -395,7 +394,7 @@ private:
 
     // Zero-copy host<->GPU staging buffers
     ZeroCopyBuffer zc_tok_emb_;      // [max_batch * H]
-    ZeroCopyBuffer zc_ple_emb_;      // [max_batch * H]
+    ZeroCopyBuffer zc_ple_emb_;      // IQ4_NL blocks or FP32 fallback
     ZeroCopyBuffer zc_argmax_ids_;   // [max_batch]
     ZeroCopyBuffer zc_argmax_probs_; // [max_v] exact online-softmax top-1 prob for adaptive MTP!
     ZeroCopyBuffer zc_topk_vals_;    // [max_v * TOPK_MAX_K]

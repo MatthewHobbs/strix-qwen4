@@ -392,6 +392,9 @@ void moe_set_workspaces(const PreallocMoeWs* ws);
 // ============================================================================
 // 7. Per-Layer N-Gram Embedding (PLE / Engram) Gate + Dilated Causal Conv1D
 // ============================================================================
+// Input contains value_count / 32 contiguous 18-byte IQ4_NL blocks.
+void launch_expand_iq4(const uint8_t* packed, float* values, int value_count, hipStream_t stream);
+
 void launch_ple_gate_and_conv(
     float*       res_hc,          // [M, 8192] in/out (adds gated + silu(conv))
     const float* ple_key_in,      // [M, 8192]

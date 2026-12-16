@@ -1,8 +1,23 @@
+#include "core/iq4.h"
 #include "kernels/kernels.h"
 #include <hip/hip_runtime.h>
 #include <cmath>
 
 namespace strix {
+
+__global__ void expand_iq4_kernel(const uint8_t* packed, float* values, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const uint8_t* block = packed + (i / iq4_block_width) * iq4_block_bytes;
+    const unsigned code = (block[2 + (i & 15)] >> ((i & 16) ? 4 : 0)) & 15;
+    values[i] = __half2float(*reinterpret_cast<const __half*>(block)) * iq4_value(code);
+}
+
+void launch_expand_iq4(const uint8_t* packed, float* values, int value_count, hipStream_t stream) {
+    hipLaunchKernelGGL(expand_iq4_kernel, dim3((value_count + 255) / 256), dim3(256), 0, stream,
+                       packed, values, value_count);
+}
+
 
 __device__ __forceinline__ float ple_w32_sum(float v) {
     v += __shfl_xor(v, 16, 32);

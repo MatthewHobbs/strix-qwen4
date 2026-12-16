@@ -1,3 +1,4 @@
+#include "core/iq4.h"
 #include "core/repacker.h"
 
 #include <algorithm>
@@ -70,11 +71,6 @@ float bf16_to_fp32(uint16_t b) {
 // ============================================================================
 // GGUF block structures (clean-room definitions matching GGUF v3 binary spec)
 // ============================================================================
-static constexpr int8_t kIQ4NL_LUT[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10,
-       1,   13,  25,  38,  53,  69,  89, 113
-};
-
 static inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& sc, uint8_t& m) {
     if (j < 4) {
         sc = q[j] & 63;
@@ -120,8 +116,8 @@ void dequant_gguf_row(GgmlType type, const uint8_t* row, float* dst, int32_t K) 
                 const uint8_t* qs = blk + 2;
                 float* out = dst + b * 32;
                 for (int i = 0; i < 16; ++i) {
-                    out[i]      = d * (float)kIQ4NL_LUT[qs[i] & 0x0F];
-                    out[i + 16] = d * (float)kIQ4NL_LUT[qs[i] >> 4];
+                    out[i]      = d * (float)iq4_value(qs[i] & 0x0F);
+                    out[i + 16] = d * (float)iq4_value(qs[i] >> 4);
                 }
             }
             return;
@@ -144,8 +140,8 @@ void dequant_gguf_row(GgmlType type, const uint8_t* row, float* dst, int32_t K) 
                     const uint8_t* q = qs + ib * 16;
                     float* o = out + ib * 32;
                     for (int l = 0; l < 16; ++l) {
-                        o[l]      = dl * (float)kIQ4NL_LUT[q[l] & 0x0F];
-                        o[l + 16] = dl * (float)kIQ4NL_LUT[q[l] >> 4];
+                        o[l]      = dl * (float)iq4_value(q[l] & 0x0F);
+                        o[l + 16] = dl * (float)iq4_value(q[l] >> 4);
                     }
                 }
             }
