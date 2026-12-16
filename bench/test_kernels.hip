@@ -1,3 +1,4 @@
+#include "kernels/moe_layout.h"
 #include "core/types.h"
 #include "core/memory.h"
 #include "core/repacker.h"
@@ -1070,6 +1071,63 @@ static bool test_higgs_hc_kernels(WeightPool& wp, GpuArena& arena, hipStream_t s
     return pass;
 }
 
+// Synthetic one-hot inputs let us choose every token's exact eight experts.
+static bool test_router_slots(GpuArena& arena, hipStream_t stream) {
+    constexpr int H = 2048;
+    arena.reset();
+    PreallocMoeWs ws;
+    ws.dedup_table = arena.alloc(sizeof(MoeDedupTable));
+    ws.cap_router_floats = 8 * 256;
+    ws.router_logits = static_cast<float*>(arena.alloc(ws.cap_router_floats * sizeof(float)));
+    moe_set_workspaces(&ws);
+    WeightMatrix w;
+    w.fmt = WeightFormat::F32;
+    w.N = 256;
+    w.K = H;
+    w.qs = arena.alloc(256 * H * sizeof(float));
+    auto* x = static_cast<float*>(arena.alloc(8 * H * sizeof(float)));
+    auto* ids = static_cast<int*>(arena.alloc(64 * sizeof(int)));
+    auto* weights = static_cast<float*>(arena.alloc(64 * sizeof(float)));
+    auto* gates = static_cast<float*>(arena.alloc(8 * sizeof(float)));
+    std::vector<float> input(8 * H), router(256 * H);
+    for (int m = 0; m < 8; ++m) input[m * H + m] = 1;
+    HIP_CHECK(hipMemcpy(x, input.data(), input.size() * sizeof(float), hipMemcpyHostToDevice));
+    bool pass = true;
+    // Complete overlap, partial overlap and all 64 experts distinct.
+    for (int stride : {0, 3, 8}) {
+        std::fill(router.begin(), router.end(), 0);
+        for (int m = 0; m < 8; ++m)
+            for (int k = 0; k < 8; ++k) router[(m * stride + k) * H + m] = 10 - k;
+        HIP_CHECK(hipMemcpy(w.qs, router.data(), router.size() * sizeof(float), hipMemcpyHostToDevice));
+        for (int M = 2; M <= 8; ++M) {
+            launch_moe_router_topk(x, w, x, ids, weights, gates, M, H, 256, 8, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            MoeDedupTable table;
+            float scores[64];
+            HIP_CHECK(hipMemcpy(&table, ws.dedup_table, sizeof(table), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(scores, weights, M * 8 * sizeof(float), hipMemcpyDeviceToHost));
+            const int count = (M - 1) * stride + 8;
+            pass &= table.n_uniq == count;
+            for (int e = 0; e < count; ++e) {
+                const auto& slot = table.slots[e];
+                pass &= slot.exp_id == e;
+                int n = 0;
+                for (int m = 0; m < M; ++m) {
+                    const int k = e - m * stride;
+                    if (k < 0 || k >= 8) continue;
+                    pass &= slot.tok_ids[n] == m && slot.inter_rows[n] == m * 9 + k
+                         && slot.weights[n] == scores[m * 8 + k];
+                    ++n;
+                }
+                pass &= slot.tok_cnt == n;
+            }
+        }
+    }
+    moe_set_workspaces(nullptr);
+    printf("  [%s] MoE expert grouping, 21 routing patterns\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 int main() {
     hipStream_t stream;
     HIP_CHECK(hipStreamCreate(&stream));
@@ -1090,8 +1148,9 @@ int main() {
     ok6 &= test_topk_logits(arena, stream, 248320, 64, false);
     bool ok7 = test_higgs_hc_kernels(wp, arena, stream);
 
+    bool ok8 = test_router_slots(arena, stream);
     HIP_CHECK(hipStreamDestroy(stream));
-    bool all = ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7;
+    bool all = ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8;
     printf("\nOverall Kernel Verification: %s\n", all ? "ALL PASSED" : "FAILED");
     return all ? 0 : 1;
 }

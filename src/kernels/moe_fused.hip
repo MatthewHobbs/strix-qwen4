@@ -1,3 +1,4 @@
+#include "kernels/moe_layout.h"
 #include "kernels/kernels.h"
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -58,25 +59,6 @@ __device__ __forceinline__ float moe_sigmoid(float x) {
 //    - Kernel 1 reads router_w ONCE for all M <= 8 tokens (zero atomics!)
 //    - Kernel 2 computes Softmax + Top-8 + MoeDedupTable in 1 block (~3 us in MALL!)
 // ============================================================================
-// Cache-sector-packed 64B expert slot: every expert's complete metadata
-// (exp_id, tok_cnt, tok_ids[8], inter_rows[8], weights[8]) sits in ONE 64B L1/L2 sector!
-struct alignas(64) MoeExpertSlot {
-    int16_t exp_id;
-    uint8_t tok_cnt;
-    uint8_t pad0;
-    uint8_t tok_ids[8];
-    uint8_t inter_rows[8];
-    uint8_t pad1[12];
-    float   weights[8];
-};
-static_assert(sizeof(MoeExpertSlot) == 64, "MoeExpertSlot must fit in one 64B cache sector");
-
-struct alignas(128) MoeDedupTable {
-    int32_t       n_uniq;
-    int32_t       pad[31];
-    MoeExpertSlot slots[64];
-};
-
 static MoeDedupTable* g_prealloc_dedup_tbl      = nullptr;
 static float*         g_prealloc_router_logits  = nullptr;
 static size_t         g_prealloc_router_cap     = 0;
@@ -207,9 +189,13 @@ __global__ void moe_softmax_topk_dedup_256_kernel(
 
     __shared__ int32_t s_ids[MB][8];
     __shared__ float   s_wts[MB][8];
-    __shared__ int16_t exp_to_slot[256];
+    // Within one token all eight selected experts are distinct.
+    __shared__ int16_t rank[MB][256];
     if constexpr (MB > 1) {
-        for (int i = threadIdx.x; i < 256; i += 128) exp_to_slot[i] = -1;
+        for (int m = 0; m < MB; ++m) {
+            rank[m][threadIdx.x] = -1;
+            rank[m][threadIdx.x + 128] = -1;
+        }
     }
 
     for (int32_t m = wid; m < MB; m += 4) {
@@ -265,29 +251,42 @@ __global__ void moe_softmax_topk_dedup_256_kernel(
 
     if constexpr (MB > 1) {
         __syncthreads();
-        if (threadIdx.x == 0 && tbl) {
-            int32_t n_u = 0;
-            #pragma unroll 1
-            for (int32_t m = 0; m < MB; ++m) {
-                #pragma unroll 1
-                for (int32_t s = 0; s < 8; ++s) {
-                    int32_t e = s_ids[m][s];
-                    float   w = s_wts[m][s];
-                    int32_t found = exp_to_slot[e];
-                    if (found < 0) {
-                        found = n_u++;
-                        exp_to_slot[e]            = (int16_t)found;
-                        tbl->slots[found].exp_id  = (int16_t)e;
-                        tbl->slots[found].tok_cnt = 0;
-                    }
-                    MoeExpertSlot& sl = tbl->slots[found];
-                    uint32_t c = sl.tok_cnt++;
-                    sl.tok_ids[c]    = (uint8_t)m;
-                    sl.inter_rows[c] = (uint8_t)(m * 9 + s);
-                    sl.weights[c]    = w;
-                }
+        const int pair = threadIdx.x;
+        const int m = pair / 8;
+        const int k = pair % 8;
+        const bool valid = m < MB;
+        const int e = valid ? s_ids[m][k] : 0;
+        if (valid) rank[m][e] = k;
+        __syncthreads();
+
+        // Elect the earliest token for each expert, then compact the leaders
+        // in original pair order across the two possible Wave32 groups.
+        unsigned mask = 0;
+        #pragma unroll
+        for (int t = 0; t < MB; ++t) {
+            if (rank[t][e] >= 0) mask |= 1u << t;
+        }
+        const bool leader = valid && !(mask & ((1u << m) - 1));
+        const unsigned leaders = __ballot(leader);
+        __shared__ int counts[2];
+        if (lane == 0 && wid < 2) counts[wid] = __popc(leaders);
+        __syncthreads();
+        if (!tbl) return;
+        if (pair == 0) tbl->n_uniq = counts[0] + counts[1];
+        if (leader) {
+            const int offset = wid == 0 ? 0 : counts[0];
+            const int slot = offset + __popc(leaders & ((1u << lane) - 1));
+            MoeExpertSlot& sl = tbl->slots[slot];
+            sl.exp_id = e;
+            sl.tok_cnt = __popc(mask);
+            int n = 0;
+            for (int t = 0; t < MB; ++t) {
+                const int r = rank[t][e];
+                if (r < 0) continue;
+                sl.tok_ids[n] = t;
+                sl.inter_rows[n] = t * 9 + r;
+                sl.weights[n++] = s_wts[t][r];
             }
-            tbl->n_uniq = n_u;
         }
     }
 }
