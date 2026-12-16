@@ -53,3 +53,7 @@ target_link_libraries(test_kernels PRIVATE strix_core)
 # Per-component GPU breakdown profiler
 add_executable(profile_breakdown bench/profile_breakdown.cpp)
 target_link_libraries(profile_breakdown PRIVATE strix_core)
+
+# Model-backed regression checks (requires the local GGUF weights).
+add_executable(test_inference bench/test_inference.cpp)
+target_link_libraries(test_inference PRIVATE strix_core)
