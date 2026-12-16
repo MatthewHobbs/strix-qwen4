@@ -5,19 +5,30 @@
 
 namespace strix {
 
+template<bool Broadcast>
 __global__ void expand_iq4_kernel(const uint8_t* packed, float* values, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const uint8_t* block = packed + (i / iq4_block_width) * iq4_block_bytes;
     const unsigned code = (block[2 + (i & 15)] >> ((i & 16) ? 4 : 0)) & 15;
-    values[i] = __half2float(*reinterpret_cast<const __half*>(block)) * iq4_value(code);
+    const float value = __half2float(*reinterpret_cast<const __half*>(block)) * iq4_value(code);
+    if constexpr (Broadcast) {
+        const int offset = (i / 2048) * 8192 + (i % 2048);
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) values[offset + c * 2048] = value;
+    } else {
+        values[i] = value;
+    }
 }
 
 void launch_expand_iq4(const uint8_t* packed, float* values, int value_count, hipStream_t stream) {
-    hipLaunchKernelGGL(expand_iq4_kernel, dim3((value_count + 255) / 256), dim3(256), 0, stream,
+    hipLaunchKernelGGL(expand_iq4_kernel<false>, dim3((value_count + 255) / 256), dim3(256), 0, stream,
                        packed, values, value_count);
 }
-
+void launch_iq4_hc_init(const uint8_t* packed, float* streams, int rows, hipStream_t stream) {
+    hipLaunchKernelGGL(expand_iq4_kernel<true>, dim3(rows * 8), dim3(256), 0, stream,
+                       packed, streams, rows * 2048);
+}
 
 __device__ __forceinline__ float ple_w32_sum(float v) {
     v += __shfl_xor(v, 16, 32);

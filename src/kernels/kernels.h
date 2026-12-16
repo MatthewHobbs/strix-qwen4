@@ -140,6 +140,9 @@ inline void launch_linear(
 // ============================================================================
 // 3. Fused Hyper-Connections (4-Stream Gated Residual) & MTP Input Prep
 // ============================================================================
+// Expand [M,2048] IQ4_NL directly into [M,4,2048] FP32 residuals.
+void launch_iq4_hc_init(const uint8_t* packed, float* streams, int rows, hipStream_t stream);
+
 void launch_hc_init(
     const float* emb, float* res_hc, int32_t M, int32_t H, int32_t hc_count, hipStream_t stream);
 

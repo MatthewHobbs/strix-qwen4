@@ -1128,8 +1128,19 @@ int32_t Qwen4Engine::forward_backbone(
     const bool want_topk = (topk_k > 0);
     const bool use_pen   = want_topk && sp && (sp->presence_penalty != 0.0f || sp->repetition_penalty != 1.0f);
 
-    // 1. Host zero-copy token + 20B Engram embedding gather (before GPU launch -> 100% L2/MALL coherent!)
-    gather_token_embeddings(tokens, M, static_cast<float*>(zc_tok_emb_.host_ptr));
+    // Do not expand token rows on the host just to broadcast them on the GPU.
+    const bool packed_tokens = tok_embd_src_->type == GgmlType::IQ4_NL && H == 2048 && cfg_.hc_count == 4;
+    if (packed_tokens) {
+        constexpr size_t bytes = 2048 / iq4_block_width * iq4_block_bytes;
+        auto* rows = static_cast<uint8_t*>(zc_tok_emb_.host_ptr);
+        #pragma omp parallel for schedule(static) if(M >= 8)
+        for (int m = 0; m < M; ++m) {
+            const int id = std::clamp(tokens[m], 0, cfg_.vocab_size - 1);
+            std::memcpy(rows + m * bytes, tok_embd_src_->data + id * bytes, bytes);
+        }
+    } else {
+        gather_token_embeddings(tokens, M, static_cast<float*>(zc_tok_emb_.host_ptr));
+    }
     if (ple_embd_src_) {
         gather_ple_engram(tokens, M, (int32_t)ple_tok_history_.size());
     }
@@ -1151,13 +1162,17 @@ int32_t Qwen4Engine::forward_backbone(
         if (pos_dev) {
             HIP_CHECK(hipMemcpyAsync(d_pos_, zc_pos_.host_ptr, sizeof(int32_t), hipMemcpyHostToDevice, stream_));
         }
-        // Zero-copy zc_tok_emb_.dev_ptr on low-M decode/verify (reads 8-64KB once, 0 blit sync!); stage H2D on prefill
-        const float* tok_emb_dev = static_cast<const float*>(zc_tok_emb_.dev_ptr);
-        if (M > 8) {
-            HIP_CHECK(hipMemcpyAsync(buf_sub_out_, zc_tok_emb_.host_ptr, (size_t)M * H * sizeof(float), hipMemcpyHostToDevice, stream_));
-            tok_emb_dev = buf_sub_out_;
+        if (packed_tokens) {
+            launch_iq4_hc_init(static_cast<const uint8_t*>(zc_tok_emb_.dev_ptr), res_hc, M, stream_);
+        } else {
+            const float* tok_emb_dev = static_cast<const float*>(zc_tok_emb_.dev_ptr);
+            if (M > 8) {
+                HIP_CHECK(hipMemcpyAsync(buf_sub_out_, zc_tok_emb_.host_ptr, (size_t)M * H * sizeof(float),
+                                         hipMemcpyHostToDevice, stream_));
+                tok_emb_dev = buf_sub_out_;
+            }
+            launch_hc_init(tok_emb_dev, res_hc, M, H, cfg_.hc_count, stream_);
         }
-        launch_hc_init(tok_emb_dev, res_hc, M, H, cfg_.hc_count, stream_);
 
         const bool fuse_final_norm = !skip_head && (compute_all_logits || M == 1);
         for (int il = 0; il < cfg_.num_layers; ++il) {
