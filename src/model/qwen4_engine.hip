@@ -9,6 +9,8 @@
 #include <cstring>
 #include <random>
 #include <omp.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 namespace strix {
 
@@ -35,6 +37,26 @@ Qwen4Engine::~Qwen4Engine() {
         (void)hipStreamDestroy(stream_);
         stream_ = nullptr;
     }
+}
+
+// Warm a mapped embedding table. Keep pages reclaimable under memory pressure.
+static void warm_embeddings(const GgufTensorInfo& table) {
+    const double start = now_ms();
+    const size_t page = getpagesize();
+    const size_t offset = reinterpret_cast<uintptr_t>(table.data) % page;
+    auto* base = const_cast<uint8_t*>(table.data) - offset;
+    const size_t bytes = table.nbytes + offset;
+    constexpr size_t chunk = 64ULL << 20;
+    // The loader uses MADV_RANDOM for inference. Enable readahead for this scan.
+    ::madvise(base, bytes, MADV_NORMAL);
+    int failed = 0;
+    #pragma omp parallel for num_threads(8) schedule(dynamic) reduction(+:failed)
+    for (size_t i = 0; i < bytes; i += chunk) {
+        if (::madvise(base + i, std::min(chunk, bytes - i), MADV_POPULATE_READ) != 0) ++failed;
+    }
+    ::madvise(base, bytes, MADV_RANDOM);
+    fprintf(stderr, "[strix-qwen4] %s warmup %.2f GB in %.2f s (%d chunks left to demand paging)\n",
+            table.name.c_str(), table.nbytes / 1e9, (now_ms() - start) / 1000.0, failed);
 }
 
 bool Qwen4Engine::load(const EngineOptions& opts) {
@@ -165,6 +187,10 @@ bool Qwen4Engine::load(const EngineOptions& opts) {
     // Free temporary pinned repacking staging buffer immediately after weight upload
     release_repack_staging();
 
+    if (opts.warm_embeddings) {
+        warm_embeddings(*tok_embd_src_);
+        if (ple_embd_src_) warm_embeddings(*ple_embd_src_);
+    }
     allocate_caches_and_scratch();
     init_draft_vocab();
     reset_state();

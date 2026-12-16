@@ -167,3 +167,12 @@ omp --model strix/qwen4-35b-a3b
 ## License
 
 [MIT](LICENSE)
+
+### Optional embedding warmup
+
+For a long-running server, add `--warm-embeddings` to populate the mapped token
+and Engram tables before reporting readiness. On UD-Q4_K_XL these occupy about
+11.8 GB of reclaimable file cache. Startup takes longer on a cold filesystem,
+but novel prompts avoid scattered disk reads while the pages stay resident.
+The default remains demand paging. With `--no-engram` only the token table is
+warmed. The warmup log reports elapsed time and any ranges left to demand paging.

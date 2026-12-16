@@ -28,6 +28,7 @@ static void print_usage(const char* prog) {
            "  --higgs-w4                 HIGGS FWHT_32 Hadamard + Lloyd-Max 4-bit on dense Q8_0 backbone layers (keeps MoE, MTP & lm_head lossless!)\n"
            "  --turbo-w4                 Re-quantize all layers to SQ4A_G32 for peak tok/s\n"
            "  --eval-ppl <int>           Evaluate cross-entropy NLL & Perplexity on first N prompt tokens (chunks of 6)\n"
+           "  --warm-embeddings          Read both embedding tables into the OS page cache at startup\n"
            "  --no-engram                Disable 20B Engram PLE table\n"
            "  --hip-graph                Capture 40-layer decode/MTP passes into HIP Graphs\n"
            "  --think                    Enable <think> chain-of-thought mode\n"
@@ -88,6 +89,7 @@ int main(int argc, char** argv) {
         else if (a == "--higgs-w4") opts.higgs_w4 = true;
         else if (a == "--turbo-w4") opts.turbo_w4 = true;
         else if (a == "--eval-ppl" && i + 1 < argc) eval_ppl_n = std::atoi(argv[++i]);
+        else if (a == "--warm-embeddings") opts.warm_embeddings = true;
         else if (a == "--no-engram") opts.use_engram = false;
         else if (a == "--hip-graph") opts.use_hip_graph = true;
         else if (a == "--no-graph") opts.use_hip_graph = false;

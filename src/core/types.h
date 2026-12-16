@@ -202,6 +202,7 @@ struct EngineOptions {
     int32_t     draft_vocab   = 32768; // Lossless hot+context draft vocab size (0 = full 248K vocab)
     bool        turbo_w4      = false; // Re-quantize all layers to SQ4A_G32 for peak tok/s
     bool        higgs_w4      = false; // HIGGS FWHT_32 Hadamard + Lloyd-Max 4-bit on Q8_0 dense backbone layers (keeps MoE, MTP & lm_head lossless!)
+    bool        warm_embeddings   = false; // Fault in mapped embedding tables before serving
     bool        use_engram    = true;  // Enable 20B Engram PLE table
     bool        use_hip_graph = false; // Optional HIP Graph capture for decode/MTP (--hip-graph)
     size_t      cache_ram_mb  = 12288; // Hybrid Radix Prefix Cache RAM budget in MB (default: 12 GB, 0 = off)
