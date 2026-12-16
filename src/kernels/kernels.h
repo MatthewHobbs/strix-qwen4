@@ -168,7 +168,11 @@ void launch_hc_combine(
     float* res_hc, const float* sublayer_out, const float* inject_scaled,
     int32_t M, int32_t H, int32_t hc_count, hipStream_t stream);
 
-// Fused HC Combine + Next Grouped RMSNorm + ActQ8 (eliminates 79 launches & 79 res_hc round-trips!)
+// Decode only: sum nine MoE slots, inject into four streams, normalize and quantize.
+// partial [M,9,2048] and xn [M,4,2048] must not overlap.
+void launch_moe_combine(float* res, const float* partial, const float* inject, const float* norm,
+                        float* xn, ActQ8 q, int M, float eps, hipStream_t stream);
+
 void launch_hc_combine_rmsnorm_q8(
     float* res_hc, const float* sublayer_out, const float* inject_scaled,
     const float* next_norm_w, float* xn_f32, ActQ8 xn_q8,
@@ -343,9 +347,9 @@ void launch_moe_decode_fused(
     const int32_t* topk_ids,       // [M, 8]
     const float*   topk_weights,   // [M, 8]
     const float*   shexp_gate,     // [M]
-    float*         inter_f32,      // scratch [M * 9, 512]
+    float*         inter_f32,      // scratch [M * 9, 2048], holds the nine partial outputs
     ActQ8          inter_q8,       // scratch [M * 9, 512]
-    float*         out_f32,        // [M, 2048]
+    float*         out_f32,        // [M, 2048], null defers reduction to launch_moe_combine
     int32_t M, int32_t top_k, hipStream_t stream,
     bool dedup_ready = false);
 

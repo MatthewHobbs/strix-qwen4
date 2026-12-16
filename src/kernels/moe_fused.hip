@@ -1351,6 +1351,7 @@ void launch_moe_decode_fused(
     }
 
     // Deterministic MALL-hot 9-to-1 float4 reduction -> out_f32 [M, H] (100% bit-exact!)
+    if (!out_f32) return;
     hipLaunchKernelGGL(moe_reduce_slots_kernel, dim3(((H >> 2) + 255) / 256, M), dim3(256), 0, stream,
         inter_f32, out_f32, M, H, top_k + 1);
 }

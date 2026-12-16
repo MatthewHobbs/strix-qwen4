@@ -868,7 +868,7 @@ bool launch_hc_up_collapse_q8(
 //    computes grouped RMSNorm(res_hc, next_norm_w) -> xn_f32 + xn_q8 in ONE pass!
 //    Eliminates 79 kernel launches & 79 full res_hc [M, 8192] global round-trips!
 // ============================================================================
-template <bool FWHT>
+template <bool FWHT, bool MoE = false>
 __global__ void hc_combine_rmsnorm_q8_kernel(
     float*       __restrict__ res_hc,
     const float* __restrict__ sublayer_out,
@@ -889,7 +889,7 @@ __global__ void hc_combine_rmsnorm_q8_kernel(
     const int32_t n_qgrp = H >> 5; // 64 for H=2048
 
     const float  inj   = inject_scaled[(size_t)m * hc_count + c];
-    const float* y_row = sublayer_out + (size_t)m * H;
+    const float* y_row = sublayer_out + (size_t)m * (MoE ? 9 : 1) * H;
     float*       r_row = res_hc       + (size_t)m * (hc_count * H) + (size_t)c * H;
     const float* w_row = next_norm_w  + (size_t)c * H;
     float*       x_row = xn_f32       + (size_t)m * (hc_count * H) + (size_t)c * H;
@@ -902,7 +902,12 @@ __global__ void hc_combine_rmsnorm_q8_kernel(
         for (int32_t it = 0; it < 8; ++it) {
             int32_t g   = it * 8 + wid;
             int32_t idx = (g << 5) + lane;
-            float r = fmaf(inj, y_row[idx], r_row[idx]);
+            float y = y_row[idx];
+            if constexpr (MoE) {
+                #pragma unroll
+                for (int slot = 1; slot < 9; ++slot) y += y_row[idx + slot * 2048];
+            }
+            float r = fmaf(inj, y, r_row[idx]);
             r_row[idx] = r;
             r_reg[it]  = r;
             sq_sum     = fmaf(r, r, sq_sum);
@@ -973,6 +978,13 @@ __global__ void hc_combine_rmsnorm_q8_kernel(
             }
         }
     }
+}
+
+void launch_moe_combine(float* res, const float* partial, const float* inject, const float* norm,
+                        float* xn, ActQ8 q, int M, float eps, hipStream_t stream) {
+    hipLaunchKernelGGL((hc_combine_rmsnorm_q8_kernel<false, true>), dim3(4, M), dim3(256), 0, stream,
+        res, partial, inject, norm, xn, q.qs, reinterpret_cast<__half*>(q.d), reinterpret_cast<__half2*>(q.sum16),
+        M, 2048, 4, eps);
 }
 
 void launch_hc_combine_rmsnorm_q8(

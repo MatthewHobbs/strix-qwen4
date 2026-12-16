@@ -508,7 +508,7 @@ void Qwen4Engine::allocate_caches_and_scratch() {
     const int32_t idx_score_rows = std::min(max_b, QSA_IDX_SCORE_STRIP);
     const int32_t moe_cap_pairs = std::max(4096, max_b * top_k);
     const int32_t moe_cap_tiles = std::max(1024, (moe_cap_pairs + 15) / 16 + cfg_.num_experts);
-    const size_t  moe_s_floats  = std::max((size_t)max_v * (top_k + 1) * I, (size_t)max_b * 2 * I);
+    const size_t  moe_s_floats  = std::max((size_t)max_v * (top_k + 1) * std::max(I, H), (size_t)max_b * 2 * I);
 
     PreallocGdnWyWs      gdn_ws{};
     PreallocQsaSplitWs   qsa_ws{};
@@ -672,7 +672,9 @@ void Qwen4Engine::allocate_caches_and_scratch() {
         qsa_ws.part_l     = (float*)alloc_b((size_t)PreallocQsaSplitWs::MAX_TOTAL_SPLITS * 16 * sizeof(float));
 
         // Branch 5: MoE Decode / Grouped Prefill Workspace
-        cursor = overlay_base;
+        // The fused combine reads all MoE slots while writing the first
+        // eight rows of buf_xn_ at overlay_base. Keep those lifetimes disjoint.
+        cursor = overlay_base + (size_t)8 * hc_dim * sizeof(float);
         buf_moe_scratch_   = (float*)alloc_b(moe_s_floats * sizeof(float));
         moe_ws.cap_pairs   = moe_cap_pairs;
         moe_ws.cap_tiles   = moe_cap_tiles;
@@ -1009,6 +1011,8 @@ void Qwen4Engine::run_decoder_layer(
         buf_moe_ids_, buf_moe_weights_, buf_shexp_gate_,
         M, H, cfg_.num_experts, cfg_.num_experts_tok, stream_);
 
+    const bool fuse_moe = M <= 8 && H == 2048 && cfg_.hc_count == 4 &&
+                          cfg_.num_experts_tok == 8 && next_hc_norm && !next_hc_fwht;
     if (M <= 8) {
         // Zero-sync fused GPU MoE decode/verify path!
         const bool dedup_ready = (M > 1 && cfg_.num_experts == 256 && cfg_.num_experts_tok == 8 && (H % 256 == 0));
@@ -1017,7 +1021,7 @@ void Qwen4Engine::run_decoder_layer(
             lw.ffn_gate_exps, lw.ffn_up_exps, lw.ffn_down_exps,
             lw.ffn_gate_shexp, lw.ffn_up_shexp, lw.ffn_down_shexp,
             buf_moe_ids_, buf_moe_weights_, buf_shexp_gate_,
-            buf_moe_scratch_, q8_512_, buf_sub_out_,
+            buf_moe_scratch_, q8_512_, fuse_moe ? nullptr : buf_sub_out_,
             M, cfg_.num_experts_tok, stream_, dedup_ready);
     } else {
         // 100% GPU-native zero-sync grouped MoE prefill (3 launches/layer vs 1,280!)
@@ -1031,7 +1035,10 @@ void Qwen4Engine::run_decoder_layer(
     }
 
     // 6. FFN HyperConnection Combine (optionally fused with next layer's Attention RMSNorm!)
-    if (next_hc_norm) {
+    if (fuse_moe) {
+        launch_moe_combine(res_hc, buf_moe_scratch_, buf_inject_, next_hc_norm,
+                           buf_xn_, q8_8192_, M, cfg_.rms_norm_eps, stream_);
+    } else if (next_hc_norm) {
         launch_hc_combine_rmsnorm_q8(
             res_hc, buf_sub_out_, buf_inject_, next_hc_norm, buf_xn_, q8_8192_,
             M, H, cfg_.hc_count, cfg_.rms_norm_eps, stream_, next_hc_fwht);
