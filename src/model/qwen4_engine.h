@@ -229,7 +229,8 @@ public:
         const SamplingParams* sp = nullptr,
         float* topk_vals_host = nullptr,
         int32_t* topk_ids_host = nullptr,
-        int32_t n_batch_prefix = 0);
+        int32_t n_batch_prefix = 0,
+        bool skip_head = false);
 
     int32_t forward_backbone(
         const std::vector<int32_t>& tokens,

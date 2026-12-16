@@ -1056,7 +1056,8 @@ int32_t Qwen4Engine::forward_backbone(
     const SamplingParams* sp,
     float* topk_vals_host,
     int32_t* topk_ids_host,
-    int32_t n_batch_prefix)
+    int32_t n_batch_prefix,
+    bool skip_head)
 {
     const int32_t H = cfg_.hidden_size;
     const bool want_topk = (topk_k > 0);
@@ -1093,7 +1094,7 @@ int32_t Qwen4Engine::forward_backbone(
         }
         launch_hc_init(tok_emb_dev, res_hc, M, H, cfg_.hc_count, stream_);
 
-        const bool fuse_final_norm = (compute_all_logits || M == 1);
+        const bool fuse_final_norm = !skip_head && (compute_all_logits || M == 1);
         for (int il = 0; il < cfg_.num_layers; ++il) {
             bool attn_ready = (il > 0 && !layers_[il].has_ple);
             const float* next_norm = nullptr;
@@ -1110,6 +1111,8 @@ int32_t Qwen4Engine::forward_backbone(
                               attn_ready, next_norm, next_fwht);
         }
 
+        // Only the final prefill chunk needs a next-token prediction.
+        if (skip_head) return;
         const int32_t n_logit_toks = compute_all_logits ? M : 1;
         const float*  hc_for_head  = compute_all_logits ? res_hc : (res_hc + (size_t)(M - 1) * cfg_.hc_dim());
 
@@ -1142,7 +1145,7 @@ int32_t Qwen4Engine::forward_backbone(
 
     if (graph_ok) {
         *static_cast<int32_t*>(zc_pos_.host_ptr) = start_pos;
-        uint64_t key = (0ULL << 32) | ((uint64_t)M << 8)
+        uint64_t key = ((uint64_t)skip_head << 7) | ((uint64_t)M << 8)
                      | ((uint64_t)use_split_kv        << 6)
                      | ((uint64_t)capture_dflash_taps << 5)
                      | ((uint64_t)commit_immediately  << 4)
@@ -1183,7 +1186,7 @@ int32_t Qwen4Engine::forward_backbone(
             for (int32_t r = 0; r < n_logit_toks; ++r) argmax_ids_host[r] = ti[(size_t)r * topk_k];
         }
         last_best_id = ti[(size_t)(n_logit_toks - 1) * topk_k];
-    } else {
+    } else if (!skip_head) {
         const int32_t* ids_ptr = static_cast<const int32_t*>(zc_argmax_ids_.host_ptr);
         if (argmax_ids_host) {
             std::memcpy(argmax_ids_host, ids_ptr, (size_t)n_logit_toks * sizeof(int32_t));
@@ -1882,7 +1885,8 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
             build_sampling_dist(tmp_topk_v, tmp_topk_i, topk_k, sampling, p0);
             next_tok = sample_from_dist(p0, rng);
         } else {
-            next_tok = forward_backbone(chunk_ptr, len, off, true, false, false, h_save, nullptr, tap_chunk);
+            next_tok = forward_backbone(chunk_ptr, len, off, true, false, false, h_save, nullptr, tap_chunk,
+                                        0, nullptr, nullptr, nullptr, 0, /*skip_head=*/!is_last);
         }
 
         if ((is_last || hit_cp) && use_mtp) {
