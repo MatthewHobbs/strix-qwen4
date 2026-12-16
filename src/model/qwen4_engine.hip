@@ -1042,6 +1042,33 @@ void Qwen4Engine::run_decoder_layer(
 // ============================================================================
 // Full 40-Layer Backbone Forward Pass
 // ============================================================================
+void Qwen4Engine::enqueue_output_head(const float* hidden, int rows, bool normalized,
+                                      int topk_k, const SamplingParams* penalties, int prefix) {
+    run_hc_mix(hidden, output_hc_norm_, output_hc_down_, output_hc_up_,
+               false, buf_mixed_, q8_2048_, nullptr, rows, /*skip_rmsnorm=*/normalized);
+
+    launch_linear(lm_head_, q8_2048_, buf_mixed_, buf_logits_, rows, stream_);
+
+    if (topk_k > 0) {
+        launch_topk_logits_batch(
+            buf_logits_,
+            static_cast<float*>(zc_topk_vals_.dev_ptr),
+            static_cast<int32_t*>(zc_topk_ids_.dev_ptr),
+            buf_topk_v_, buf_topk_i_,
+            rows, cfg_.vocab_size, topk_k, stream_,
+            nullptr,
+            penalties ? static_cast<const uint8_t*>(zc_seen_tokens_.dev_ptr) : nullptr,
+            (penalties && prefix > 0) ? static_cast<const int32_t*>(zc_batch_toks_.dev_ptr) : nullptr,
+            penalties ? prefix : 0,
+            penalties ? penalties->presence_penalty : 0.0f,
+            penalties ? penalties->repetition_penalty : 1.0f);
+    } else {
+        launch_argmax_batch(
+            buf_logits_, static_cast<int32_t*>(zc_argmax_ids_.dev_ptr),
+            buf_argmax_v_, buf_argmax_i_, rows, cfg_.vocab_size, stream_);
+    }
+}
+
 int32_t Qwen4Engine::forward_backbone(
     const int32_t* tokens,
     int32_t M,
@@ -1116,29 +1143,8 @@ int32_t Qwen4Engine::forward_backbone(
         const int32_t n_logit_toks = compute_all_logits ? M : 1;
         const float*  hc_for_head  = compute_all_logits ? res_hc : (res_hc + (size_t)(M - 1) * cfg_.hc_dim());
 
-        run_hc_mix(hc_for_head, output_hc_norm_, output_hc_down_, output_hc_up_,
-                   false, buf_mixed_, q8_2048_, nullptr, n_logit_toks, /*skip_rmsnorm=*/fuse_final_norm);
-
-        launch_linear(lm_head_, q8_2048_, buf_mixed_, buf_logits_, n_logit_toks, stream_);
-
-        if (want_topk) {
-            launch_topk_logits_batch(
-                buf_logits_,
-                static_cast<float*>(zc_topk_vals_.dev_ptr),
-                static_cast<int32_t*>(zc_topk_ids_.dev_ptr),
-                buf_topk_v_, buf_topk_i_,
-                n_logit_toks, cfg_.vocab_size, topk_k, stream_,
-                nullptr,
-                use_pen ? static_cast<const uint8_t*>(zc_seen_tokens_.dev_ptr) : nullptr,
-                (use_pen && n_batch_prefix > 0) ? static_cast<const int32_t*>(zc_batch_toks_.dev_ptr) : nullptr,
-                use_pen ? std::min(n_batch_prefix, std::min(M, 16)) : 0,
-                use_pen ? sp->presence_penalty : 0.0f,
-                use_pen ? sp->repetition_penalty : 1.0f);
-        } else {
-            launch_argmax_batch(
-                buf_logits_, static_cast<int32_t*>(zc_argmax_ids_.dev_ptr),
-                buf_argmax_v_, buf_argmax_i_, n_logit_toks, cfg_.vocab_size, stream_);
-        }
+        enqueue_output_head(hc_for_head, n_logit_toks, fuse_final_norm, topk_k,
+                            use_pen ? sp : nullptr, std::min({n_batch_prefix, M, 16}));
     };
 
     const int32_t n_logit_toks = compute_all_logits ? M : 1;
@@ -1748,8 +1754,11 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
     // ------------------------------------------------------------------------
     int32_t prefill_start = 0;
     const int32_t L = (int32_t)prompt_ids.size();
+    // Replaying a single MTP position can change the proposal and RNG
+    // consumption compared with a batched prefill. Preserve seeded retries.
+    const bool allow_exact = use_mtp && (is_greedy || sampling.seed == 0);
     bool active_exact_hit = reuse_prefix && !use_df2 && !committed_tokens_.empty()
-                         && (int32_t)committed_tokens_.size() < L
+                         && (int32_t)committed_tokens_.size() <= L - (allow_exact ? 0 : 1)
                          && (!use_mtp || has_last_h_committed_)
                          && std::equal(committed_tokens_.begin(), committed_tokens_.end(), prompt_ids.begin());
 
@@ -1760,7 +1769,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
         int32_t restored = prefix_cache_.match_and_restore(
             prompt_ids, active_kv_tokens_, active_mtp_valid_,
             live_gdn_ptrs(), ple_conv_comm_, stream_,
-            &stats.cache_restore_ms, &stats.cache_kv_copied_b);
+            &stats.cache_restore_ms, &stats.cache_kv_copied_b, allow_exact);
         if (restored > 0) {
             committed_tokens_.assign(prompt_ids.begin(), prompt_ids.begin() + restored);
             active_kv_tokens_ = committed_tokens_;
@@ -1827,7 +1836,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
     // 1. Chunked Prompt Prefill (only evaluates suffix [prefill_start .. L-1]!)
     // ------------------------------------------------------------------------
     double t_pf0 = now_ms();
-    if (prefill_start > 0 && use_mtp) {
+    if (prefill_start > 0 && prefill_start < L && use_mtp) {
         // Sync the 1 boundary MTP position (prefill_start - 1) using saved h_backbone[prefill_start - 1]
         forward_mtp(&prompt_ids[prefill_start], 1, buf_h_last_committed_, prefill_start - 1,
                     true, nullptr, nullptr, nullptr);
@@ -1842,6 +1851,39 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
     float    first_draft_conf = 1.0f;
     float    tmp_topk_v[TOPK_MAX_K];
     int32_t  tmp_topk_i[TOPK_MAX_K];
+
+    auto seed_mtp = [&](const int32_t* tokens, int len, const float* hidden, int off) {
+        if (!is_greedy) {
+            mark_seen(next_tok);
+            forward_mtp(tokens, len, hidden, off, true, buf_h_mtp_a_,
+                        nullptr, nullptr, topk_k, &sampling, tmp_topk_v, tmp_topk_i, nullptr, 0);
+            build_sampling_dist(tmp_topk_v, tmp_topk_i, topk_k, sampling, first_draft_dist);
+            first_draft_tok  = sample_from_dist(first_draft_dist, rng, &first_draft_prob);
+            first_draft_conf = first_draft_dist.probs[0];
+        } else {
+            forward_mtp(tokens, len, hidden, off, true, buf_h_mtp_a_,
+                        &first_draft_tok, adaptive_mtp ? &first_draft_conf : nullptr);
+        }
+    };
+
+    // A retry can sample anew from the final hidden state. The last MTP
+    // cache slot depends on the *new* first token, so always overwrite it.
+    const bool exact_hit = allow_exact && L > 0 && prefill_start == L;
+    if (exact_hit) {
+        if (should_cancel && should_cancel()) return generated;
+        enqueue_output_head(buf_h_last_committed_, 1, false, topk_k, nullptr, 0);
+        HIP_CHECK(hipStreamSynchronize(stream_));
+        if (is_greedy) {
+            next_tok = *static_cast<const int32_t*>(zc_argmax_ids_.host_ptr);
+        } else {
+            TopKDist p0;
+            build_sampling_dist(static_cast<const float*>(zc_topk_vals_.host_ptr),
+                                static_cast<const int32_t*>(zc_topk_ids_.host_ptr), topk_k, sampling, p0);
+            next_tok = sample_from_dist(p0, rng);
+        }
+        seed_mtp(&next_tok, 1, buf_h_last_committed_, L - 1);
+        mtp_pos_ = active_mtp_valid_ = L;
+    }
 
     const int32_t chunk_sz = opts_.max_batch;
     const int32_t df_commit_start = use_df2 ? std::max(0, L - dflash_.cfg.sliding_window) : 0;
@@ -1922,17 +1964,7 @@ std::vector<int32_t> Qwen4Engine::generate_sampled(
                 }
                 mtp_ptr[len - 1] = next_tok;
 
-                if (!is_greedy) {
-                    mark_seen(next_tok);
-                    forward_mtp(mtp_ptr, len, buf_h_backbone_, off, true, buf_h_mtp_a_,
-                                nullptr, nullptr, topk_k, &sampling, tmp_topk_v, tmp_topk_i, nullptr, 0);
-                    build_sampling_dist(tmp_topk_v, tmp_topk_i, topk_k, sampling, first_draft_dist);
-                    first_draft_tok  = sample_from_dist(first_draft_dist, rng, &first_draft_prob);
-                    first_draft_conf = first_draft_dist.probs[0];
-                } else {
-                    forward_mtp(mtp_ptr, len, buf_h_backbone_, off, true, buf_h_mtp_a_,
-                                &first_draft_tok, adaptive_mtp ? &first_draft_conf : nullptr);
-                }
+                seed_mtp(mtp_ptr, len, buf_h_backbone_, off);
             }
             mtp_pos_ = next_end;
             active_mtp_valid_ = next_end;

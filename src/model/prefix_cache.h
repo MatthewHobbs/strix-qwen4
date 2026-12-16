@@ -115,7 +115,7 @@ public:
         float* cur_ple_conv_comm,
         hipStream_t stream);
 
-    // Find longest strict prefix checkpoint (cp.len < prompt_ids.size()) matching prompt_ids,
+    // Find longest matching checkpoint (exact matches require a saved final hidden state),
     // and restore recurrent state + ONLY the missing KV range [safe_gpu_valid .. cp.len-1].
     // Returns restored token length (0 on cache miss).
     int32_t match_and_restore(
@@ -126,7 +126,8 @@ public:
         float* cur_ple_conv_comm,
         hipStream_t stream,
         double* out_restore_ms = nullptr,
-        size_t* out_kv_bytes_copied = nullptr);
+        size_t* out_kv_bytes_copied = nullptr,
+        bool allow_exact = false);
 
     // Check if a checkpoint of exact length/tokens already exists (O(1) hash check)
     bool has_checkpoint(const std::vector<int32_t>& tokens) const;

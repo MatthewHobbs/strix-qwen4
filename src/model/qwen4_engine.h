@@ -313,6 +313,8 @@ private:
     void gather_ple_engram(const std::vector<int32_t>& tokens, int32_t history_len, float* dst_host) {
         gather_ple_engram(tokens.data(), (int32_t)tokens.size(), history_len, dst_host);
     }
+    void enqueue_output_head(const float* hidden, int rows, bool normalized,
+                             int topk_k, const SamplingParams* penalties, int prefix);
     void run_hc_mix(
         const float* res_hc, const float* w_norm,
         const WeightMatrix& w_down, const WeightMatrix& w_up,

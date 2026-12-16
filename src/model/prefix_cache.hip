@@ -596,11 +596,12 @@ int32_t HybridPrefixCache::match_and_restore(
     float* cur_ple_conv_comm,
     hipStream_t stream,
     double* out_restore_ms,
-    size_t* out_kv_bytes_copied)
+    size_t* out_kv_bytes_copied,
+    bool allow_exact)
 {
     if (out_restore_ms) *out_restore_ms = 0.0;
     if (out_kv_bytes_copied) *out_kv_bytes_copied = 0;
-    if (!enabled() || checkpoints_.empty() || prompt_ids.size() <= 1) {
+    if (!enabled() || checkpoints_.empty() || prompt_ids.empty()) {
         total_misses_++;
         return 0;
     }
@@ -608,15 +609,15 @@ int32_t HybridPrefixCache::match_and_restore(
     double t0 = pc_now_ms();
     const int32_t L = (int32_t)prompt_ids.size();
 
-    // Find longest strict prefix checkpoint (cp.len < L) with exact token match!
+    const int32_t limit = allow_exact ? L : L - 1;
     Checkpoint* best = nullptr;
     int32_t best_len = 0;
 
-    // Precompute candidate checkpoint lengths < L to avoid hashing beyond max checkpoint length
+    // Precompute candidate checkpoint lengths to avoid hashing beyond max checkpoint length
     int32_t max_cp_len = 0;
     for (const auto& cp : checkpoints_) {
         int32_t cl = (int32_t)cp->tokens.size();
-        if (cl < L && cl > max_cp_len) max_cp_len = cl;
+        if (cl <= limit && cl > max_cp_len) max_cp_len = cl;
     }
     if (max_cp_len == 0) {
         total_misses_++;
@@ -632,7 +633,7 @@ int32_t HybridPrefixCache::match_and_restore(
 
     for (auto& cp : checkpoints_) {
         int32_t cl = (int32_t)cp->tokens.size();
-        if (cl <= best_len || cl >= L) continue;
+        if (cl <= best_len || cl > limit) continue;
         if (cp->hash == tmp_ph_[(size_t)cl]
             && std::memcmp(cp->tokens.data(), prompt_ids.data(), (size_t)cl * sizeof(int32_t)) == 0)
         {
