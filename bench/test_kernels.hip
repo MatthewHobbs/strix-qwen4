@@ -1128,6 +1128,49 @@ static bool test_router_slots(GpuArena& arena, hipStream_t stream) {
     return pass;
 }
 
+// Probe the three score-cache sizes and the streamed tail, including ties
+// at the selection boundary. Only channel zero contributes to the dot product.
+static bool test_indexer(GpuArena& arena, hipStream_t stream) {
+    constexpr int M = 7, blocks = 65536, D = 128, heads = 4, keep = 512;
+    arena.reset();
+    std::vector<float> q(M * heads * D);
+    std::vector<__half> k(blocks * D, __float2half(0.0f));
+    for (int m = 0; m < M; ++m) q[m * heads * D] = m == 1 ? 0.0f : 1.0f;
+    auto score = [](int b) { return (b * 37) % 1024; };
+    for (int b = 0; b < blocks; ++b) k[b * D] = __float2half(static_cast<float>(score(b)));
+    auto* query = static_cast<float*>(arena.alloc(q.size() * sizeof(float)));
+    auto* keys = static_cast<__half*>(arena.alloc(k.size() * sizeof(__half)));
+    auto* scores = static_cast<float*>(arena.alloc(M * blocks * sizeof(float)));
+    auto* ids = static_cast<int*>(arena.alloc(M * keep * sizeof(int)));
+    auto* counts = static_cast<int*>(arena.alloc(M * sizeof(int)));
+    HIP_CHECK(hipMemcpy(query, q.data(), q.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(keys, k.data(), k.size() * sizeof(__half), hipMemcpyHostToDevice));
+    bool pass = true;
+    for (int end : {2052, 8192, 8196, 32768, 32772, 131072, 131076, 262144}) {
+        launch_qsa_indexer_select(query, keys, scores, ids, counts, end - M, M, heads, D, 4, keep, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        int selected[M][keep], sizes[M];
+        HIP_CHECK(hipMemcpy(selected, ids, sizeof(selected), hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(sizes, counts, sizeof(sizes), hipMemcpyDeviceToHost));
+        for (int m = 0; m < M; ++m) {
+            const int valid = (end - M + m + 1) / 4;
+            const int n = std::min(valid, keep);
+            std::vector<int> reference(valid);
+            for (int b = 0; b < valid; ++b) reference[b] = b;
+            if (m != 1) {
+                std::partial_sort(reference.begin(), reference.begin() + n, reference.end(),
+                                  [&](int a, int b) {
+                                      return score(a) == score(b) ? a < b : score(a) > score(b);
+                                  });
+                std::sort(reference.begin(), reference.begin() + n);
+            }
+            pass &= sizes[m] == n && std::equal(reference.begin(), reference.begin() + n, selected[m]);
+        }
+    }
+    printf("  [%s] Sparse index selection, 56 rows including all-equal scores\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 int main() {
     hipStream_t stream;
     HIP_CHECK(hipStreamCreate(&stream));
@@ -1149,8 +1192,9 @@ int main() {
     bool ok7 = test_higgs_hc_kernels(wp, arena, stream);
 
     bool ok8 = test_router_slots(arena, stream);
+    bool ok9 = test_indexer(arena, stream);
     HIP_CHECK(hipStreamDestroy(stream));
-    bool all = ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8;
+    bool all = ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9;
     printf("\nOverall Kernel Verification: %s\n", all ? "ALL PASSED" : "FAILED");
     return all ? 0 : 1;
 }

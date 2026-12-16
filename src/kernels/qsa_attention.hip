@@ -319,6 +319,7 @@ __global__ void qsa_score_blocks_kernel(
 
 // Fast GPU Threshold/Histogram Top-K Selection (picks exact top-512 block IDs for each query m)
 // Uses iterative binary search on float threshold in 1 block of 256 threads (~15 us even at 32K ctx!)
+template<int Cached>
 __global__ void qsa_select_topk_blocks_kernel(
     const float* __restrict__ block_scores, // [M, max_blocks]
     int32_t*     __restrict__ selected_out, // [M, block_topk]
@@ -341,12 +342,23 @@ __global__ void qsa_select_topk_blocks_kernel(
 
     const float* scores = block_scores + (size_t)m * max_blocks;
 
-    // 1. Find min & max score across n_valid blocks
+    // Each lane retains its strided scores for the repeated threshold scans.
+    // Cap register use for very long contexts and stream just the remainder.
+    float local[Cached];
     float lmin = FLT_MAX, lmax = -FLT_MAX;
-    for (int32_t b = tid; b < n_valid; b += blockDim.x) {
-        float s = scores[b];
-        if (s < lmin) lmin = s;
-        if (s > lmax) lmax = s;
+    #pragma unroll
+    for (int i = 0; i < Cached; ++i) {
+        const int b = tid + 256 * i;
+        const float score = b < n_valid ? scores[b] : -FLT_MAX;
+        local[i] = score;
+        if (b < n_valid) lmin = fminf(lmin, score);
+        lmax = fmaxf(lmax, score);
+    }
+    if constexpr (Cached == 128) {
+        for (int b = tid + 256 * Cached; b < n_valid; b += 256) {
+            lmin = fminf(lmin, scores[b]);
+            lmax = fmaxf(lmax, scores[b]);
+        }
     }
     __shared__ float s_min[8], s_max[8];
     __shared__ uint32_t s_cnt;
@@ -374,8 +386,10 @@ __global__ void qsa_select_topk_blocks_kernel(
     for (int it = 0; it < 28; ++it) {
         float mid = 0.5f * (lo + hi);
         uint32_t lc = 0;
-        for (int32_t b = tid; b < n_valid; b += blockDim.x) {
-            if (scores[b] > mid) lc++;
+        #pragma unroll
+        for (int i = 0; i < Cached; ++i) lc += local[i] > mid;
+        if constexpr (Cached == 128) {
+            for (int b = tid + 256 * Cached; b < n_valid; b += 256) lc += scores[b] > mid;
         }
         // Warp + block reduction (zero atomics!)
         for (int off = 16; off > 0; off >>= 1) lc += __shfl_xor(lc, off, 32);
@@ -388,6 +402,8 @@ __global__ void qsa_select_topk_blocks_kernel(
             if (lane == 0) s_cnt = tot;
         }
         __syncthreads();
+        // Exactly K strict winners need no tie resolution. Every wave sees the same count.
+        if (s_cnt == (uint32_t)block_topk) { hi = mid; break; }
         if ((int32_t)s_cnt > block_topk) lo = mid;
         else hi = mid;
     }
@@ -491,10 +507,15 @@ void launch_qsa_indexer_select(
                 idx_q + (size_t)m0 * idx_n_heads * idx_head_dim, idx_k_pool_cache, block_scores,
                 strip_start, m_len, max_blocks, idx_n_heads, idx_head_dim, compress_ratio);
         }
-        hipLaunchKernelGGL(
-            qsa_select_topk_blocks_kernel, dim3(m_len), dim3(256), 0, stream,
-            block_scores, selected_blocks + (size_t)m0 * block_topk, num_selected + m0,
-            strip_start, m_len, max_blocks, compress_ratio, block_topk);
+        auto select = [&]<int Cached>() {
+            hipLaunchKernelGGL(
+                qsa_select_topk_blocks_kernel<Cached>, dim3(m_len), dim3(256), 0, stream,
+                block_scores, selected_blocks + (size_t)m0 * block_topk, num_selected + m0,
+                strip_start, m_len, max_blocks, compress_ratio, block_topk);
+        };
+        if (max_blocks <= 8 * 256) select.template operator()<8>();
+        else if (max_blocks <= 32 * 256) select.template operator()<32>();
+        else select.template operator()<128>();
     }
 }
 
