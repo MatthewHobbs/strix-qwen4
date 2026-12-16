@@ -300,7 +300,7 @@ bool HybridPrefixCache::acquire_kv_blk_buf(PinnedBuf& dst, size_t n_bytes) {
     return dst.alloc(n_bytes);
 }
 
-bool HybridPrefixCache::acquire_tail_buf(PinnedBuf& dst, size_t n_bytes) {
+bool HybridPrefixCache::acquire_tail_buf(PinnedBuf& dst, size_t n_bytes, size_t slack) {
     if (n_bytes == 0) return dst.alloc(0);
     const size_t req = pc_align16(n_bytes);
     // Reuse a pooled pinned tail buffer if it fits tightly (<= 2x req or <= +512 KB) to avoid KFD churn!
@@ -308,7 +308,7 @@ bool HybridPrefixCache::acquire_tail_buf(PinnedBuf& dst, size_t n_bytes) {
     size_t best_sz  = (size_t)-1;
     for (size_t i = 0; i < free_tail_bufs_.size(); ++i) {
         size_t sz = free_tail_bufs_[i].bytes;
-        if (sz >= req && sz <= req + std::max(req, (size_t)(512ULL << 10)) && sz < best_sz) {
+        if (sz >= req && sz - req <= slack && sz <= req + std::max(req, (size_t)(512ULL << 10)) && sz < best_sz) {
             best_sz = sz;
             best_idx = i;
         }
@@ -370,9 +370,8 @@ size_t HybridPrefixCache::rec_state_bytes() const {
     return gdn_layers_.size() * gdn_layer_b + (size_t)hc_dim_ * 9 * sizeof(float) + (size_t)hc_dim_ * sizeof(float);
 }
 
-void HybridPrefixCache::release_checkpoint_blocks(Checkpoint& cp) {
-    unindex_checkpoint(&cp);
-    for (const auto& k : cp.kv_block_keys) {
+void HybridPrefixCache::release_kv_blocks(const std::vector<BlockKey>& keys) {
+    for (const auto& k : keys) {
         auto it = kv_blocks_.find(k);
         if (it != kv_blocks_.end()) {
             if (it->second->ref_count > 1) {
@@ -387,6 +386,11 @@ void HybridPrefixCache::release_checkpoint_blocks(Checkpoint& cp) {
             }
         }
     }
+}
+
+void HybridPrefixCache::release_checkpoint_blocks(Checkpoint& cp) {
+    unindex_checkpoint(&cp);
+    release_kv_blocks(cp.kv_block_keys);
     used_bytes_ -= (cp.tail_kv.bytes + cp.rec_state.bytes);
     if (cp.rec_state.pinned && cp.rec_state.bytes > 0) {
         pooled_bytes_ += cp.rec_state.bytes;
@@ -478,14 +482,19 @@ void HybridPrefixCache::save_checkpoint(
     const size_t tail_sz = kv_tail_bytes(tail_len);
     const size_t rec_sz  = rec_state_bytes();
 
+    // Reserve shared blocks before eviction. The victim may be their last
+    // owner, in which case releasing them would invalidate the admission cost.
+    const size_t fixed = pc_align16(tail_sz) + pc_align16(rec_sz);
+    if (fixed + tmp_blk_keys_.size() * blk_sz > budget_bytes_) return;
     size_t new_blks = 0;
-    for (const auto& k : tmp_blk_keys_) {
-        if (kv_blocks_.find(k) == kv_blocks_.end()) new_blks++;
+    for (const auto& key : tmp_blk_keys_) {
+        auto it = kv_blocks_.find(key);
+        if (it == kv_blocks_.end()) ++new_blks;
+        else ++it->second->ref_count;
     }
-    size_t needed_bytes = new_blks * blk_sz + tail_sz + rec_sz;
-    if (needed_bytes > budget_bytes_) return; // single checkpoint exceeds entire cache budget
-
+    const size_t needed_bytes = new_blks * blk_sz + fixed;
     evict_to_fit(needed_bytes);
+    const size_t slack = budget_bytes_ - used_bytes_ - needed_bytes;
 
     auto cp = std::make_unique<Checkpoint>();
     cp->tokens        = tokens;
@@ -496,13 +505,15 @@ void HybridPrefixCache::save_checkpoint(
     cp->last_used     = ++use_clock_;
     cp->is_system     = is_system_boundary;
 
-    if (!acquire_rec_buf(cp->rec_state, rec_sz) || !acquire_tail_buf(cp->tail_kv, tail_sz)) {
+    if (!acquire_rec_buf(cp->rec_state, rec_sz) || !acquire_tail_buf(cp->tail_kv, tail_sz, slack)) {
         // Free pooled buffers and retry once in case OS pinned memory was tight
         trim_free_pools();
         if ((!cp->rec_state.host_ptr && !cp->rec_state.alloc(rec_sz))
             || (tail_sz > 0 && !cp->tail_kv.host_ptr && !cp->tail_kv.alloc(tail_sz))) {
             fprintf(stderr, "[strix-cache] Warning: pinned alloc failed for checkpoint (%zu MB)\n",
                     (rec_sz + tail_sz) >> 20);
+            release_kv_blocks(tmp_blk_keys_);
+            trim_free_pools();
             return;
         }
     }
@@ -513,25 +524,15 @@ void HybridPrefixCache::save_checkpoint(
     tmp_dev_ptrs_.reserve(new_blks);
     tmp_blk_ids_.reserve(new_blks);
 
-    bool alloc_ok = true;
     for (int32_t b = 0; b < n_full; ++b) {
         const auto& key = tmp_blk_keys_[b];
-        auto it = kv_blocks_.find(key);
-        if (it != kv_blocks_.end()) {
-            it->second->ref_count++;
-        } else {
+        if (!kv_blocks_.contains(key)) {
             auto blk = std::make_unique<KvBlock>();
             if (!acquire_kv_blk_buf(blk->buf, blk_sz)) {
-                alloc_ok = false;
-                // Undo refcounts already incremented for 0..b-1
-                for (int32_t j = 0; j < b; ++j) {
-                    auto jit = kv_blocks_.find(tmp_blk_keys_[j]);
-                    if (jit != kv_blocks_.end()) {
-                        if (jit->second->ref_count > 1) jit->second->ref_count--;
-                        else { used_bytes_ -= jit->second->buf.bytes; kv_blocks_.erase(jit); }
-                    }
-                }
-                break;
+                // Roll back both newly allocated and previously reserved blocks.
+                release_kv_blocks(tmp_blk_keys_);
+                trim_free_pools();
+                return;
             }
             blk->ref_count = 1;
             used_bytes_ += blk->buf.bytes;
@@ -540,7 +541,6 @@ void HybridPrefixCache::save_checkpoint(
             kv_blocks_.emplace(key, std::move(blk));
         }
     }
-    if (!alloc_ok) { trim_free_pools(); return; }
 
     used_bytes_ += cp->rec_state.bytes + cp->tail_kv.bytes;
     trim_free_pools();

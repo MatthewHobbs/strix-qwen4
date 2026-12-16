@@ -181,10 +181,11 @@ private:
     };
 
     void evict_to_fit(size_t incoming_bytes);
+    void release_kv_blocks(const std::vector<BlockKey>& keys);
     void release_checkpoint_blocks(Checkpoint& cp);
     bool acquire_rec_buf(PinnedBuf& dst, size_t n_bytes);
     bool acquire_kv_blk_buf(PinnedBuf& dst, size_t n_bytes);
-    bool acquire_tail_buf(PinnedBuf& dst, size_t n_bytes);
+    bool acquire_tail_buf(PinnedBuf& dst, size_t n_bytes, size_t slack);
     void trim_free_pools();
     void index_checkpoint(Checkpoint* cp);
     void unindex_checkpoint(Checkpoint* cp);
