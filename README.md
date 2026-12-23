@@ -188,6 +188,12 @@ omp --model strix/qwen4-35b-a3b
 
 ---
 
+## Acknowledgements
+
+* Strix Halo unified-memory (GTT) configuration: the kernel/BIOS tweaks that unlock the large GPU-addressable memory pool this engine relies on for long-context and large-model operation are documented by Zypher Systems in [Unlocking the Beast: Pushing AMD Strix Halo to 120GB Unified VRAM under Linux](https://zyphersystems.com/blog/strix-halo-setup/).
+
+---
+
 ## License
 
 [MIT](LICENSE)
