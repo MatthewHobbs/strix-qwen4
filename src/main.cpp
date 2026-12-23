@@ -42,6 +42,7 @@ static void print_usage(const char* prog) {
            "  --serve [port]             Run OpenAI-compatible HTTP/SSE server (default port: 8080)\n"
            "  --host <addr>              Bind address for --serve (default: 127.0.0.1)\n"
            "  --model-id <name>          Advertised model ID for --serve (default: qwen4-35b-a3b)\n"
+           "  --api-key-file <path>      Require Bearer <key> on protected routes; /health stays open\n"
            "  --cache-ram-gb <float>     Hybrid Radix Prefix Cache RAM budget in GB (default: 12, 0=off)\n"
            "  --raw                      Do not wrap prompt in Qwen4 chat template\n"
            "  --quiet                    Suppress streaming generated tokens (print summary only)\n"
@@ -109,6 +110,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--host" && i + 1 < argc) srv_opts.host = argv[++i];
         else if (a == "--model-id" && i + 1 < argc) srv_opts.model_id = argv[++i];
+        else if (a == "--api-key-file" && i + 1 < argc) srv_opts.api_key_file = argv[++i];
         else if (a == "--cache-ram-gb" && i + 1 < argc) opts.cache_ram_mb = (size_t)(std::strtod(argv[++i], nullptr) * 1024.0);
         else if (a == "--raw") raw_prompt = true;
         else if (a == "--quiet") quiet = true;

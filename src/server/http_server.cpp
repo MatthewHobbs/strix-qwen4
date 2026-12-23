@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -28,6 +29,56 @@
 #include <vector>
 
 namespace strix {
+
+// In-flight generations, reported by GET /slots (Bearer-authenticated) to
+// read-only stall watchers: one entry per active chat completion, n_decoded
+// advanced per token. An idle server reports an empty array.
+class GenRegistry {
+public:
+    void begin(uint64_t seq) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        entries_.push_back({seq, 0});
+    }
+
+    void progress(uint64_t seq) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto& e : entries_) {
+            if (e.seq == seq) { ++e.n_decoded; return; }
+        }
+    }
+
+    void end(uint64_t seq) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].seq == seq) { entries_.erase(entries_.begin() + i); return; }
+        }
+    }
+
+    std::string slots_json() const {
+        std::lock_guard<std::mutex> lk(mtx_);
+        std::string out = "[";
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (i) out += ",";
+            out += "{\"id\":" + std::to_string(entries_[i].seq)
+                 + ",\"id_task\":\"chat\",\"is_processing\":true"
+                 + ",\"n_decoded\":" + std::to_string(entries_[i].n_decoded) + "}";
+        }
+        return out + "]";
+    }
+
+private:
+    struct Entry { uint64_t seq; uint64_t n_decoded; };
+    mutable std::mutex mtx_;
+    std::vector<Entry> entries_;
+};
+
+// Removes a registry entry on scope exit, including early returns.
+struct GenGuard {
+    GenRegistry& reg;
+    uint64_t seq;
+    GenGuard(GenRegistry& r, uint64_t s) : reg(r), seq(s) {}
+    ~GenGuard() { reg.end(seq); }
+};
 
 namespace {
 
@@ -494,6 +545,19 @@ static void send_json_response(int fd, int status, const char* reason, const std
     std::string hdr = oss.str();
     send_all(fd, hdr);
     send_all(fd, body);
+}
+
+// Bearer check for --api-key-file. /health and OPTIONS stay open; every other
+// route needs "Authorization: Bearer <key>". Empty api_key disables auth.
+static bool authorized(const HttpRequest& req, const std::string& api_key) {
+    if (api_key.empty()) return true;
+    if (req.method == "OPTIONS") return true;
+    if (req.path == "/health" || req.path == "/v1/health") return true;
+    auto it = req.headers.find("authorization");
+    if (it == req.headers.end() || it->second.size() <= 7) return false;
+    if (lower_ascii(it->second.substr(0, 7)) != "bearer ") return false;
+    std::string tok = trim_ws(it->second.substr(7));
+    return !tok.empty() && tok == api_key;
 }
 
 // ============================================================================
@@ -997,7 +1061,8 @@ static void handle_chat_completions(
     Qwen4Engine& engine,
     const ServerOptions& opts,
     const std::string& body,
-    uint64_t req_seq)
+    uint64_t req_seq,
+    GenRegistry& reg)
 {
     JsonValue req;
     if (!parse_json(body, req) || !req.is_obj()) {
@@ -1045,6 +1110,9 @@ static void handle_chat_completions(
     }
     int32_t avail_ctx = std::max(1, max_ctx - (int32_t)prompt_ids.size() - 16);
     if (max_tokens > avail_ctx) max_tokens = avail_ctx;
+
+    reg.begin(req_seq);
+    GenGuard guard(reg, req_seq);
 
     bool stream = false;
     if (const JsonValue* v = req.get("stream"); v && v->is_bool()) stream = v->bval;
@@ -1246,6 +1314,7 @@ static void handle_chat_completions(
         if (!client_alive || g_server_stop.load()) return false;
         if (tok.is_stop_token(tok_id)) return false;
         completion_tokens++;
+        reg.progress(req_seq);
 
         if (tok_id == THINK_E && state == ST_THINK) {
             if (!utf8_pending.empty()) { emit_reasoning(utf8_pending); utf8_pending.clear(); }
@@ -1412,6 +1481,24 @@ static void handle_chat_completions(
 } // namespace
 
 int run_http_server(Qwen4Engine& engine, const ServerOptions& opts) {
+    std::string api_key;
+    if (!opts.api_key_file.empty()) {
+        std::ifstream ifs(opts.api_key_file);
+        if (!ifs) {
+            fprintf(stderr, "[strix-server] Cannot read --api-key-file: %s\n",
+                    opts.api_key_file.c_str());
+            return 1;
+        }
+        std::string k((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        size_t b = k.find_first_not_of(" \t\r\n");
+        if (b == std::string::npos) {
+            fprintf(stderr, "[strix-server] --api-key-file is empty: %s\n",
+                    opts.api_key_file.c_str());
+            return 1;
+        }
+        api_key = k.substr(b, k.find_last_not_of(" \t\r\n") - b + 1);
+    }
+
     ::signal(SIGPIPE, SIG_IGN);
     struct sigaction sa{};
     sa.sa_handler = handle_sigint;
@@ -1451,14 +1538,15 @@ int run_http_server(Qwen4Engine& engine, const ServerOptions& opts) {
     PrefixCacheStats init_pcs = engine.prefix_cache_stats();
     fprintf(stderr,
             "[strix-server] Listening on http://%s:%d/v1 | model=%s | max_ctx=%d | "
-            "RadixPrefixCache=%.1f GB | Model-card sampling: Think(T=1.0,p=0.95,k=20) / Non-Think(T=0.7,p=0.80,k=20,pres=1.5)\n",
+            "RadixPrefixCache=%.1f GB | auth=%s | Model-card sampling: Think(T=1.0,p=0.95,k=20) / Non-Think(T=0.7,p=0.80,k=20,pres=1.5)\n",
             opts.host.c_str(), opts.port, opts.model_id.c_str(), engine.config().max_context,
-            init_pcs.bytes_budget / 1e9);
+            init_pcs.bytes_budget / 1e9, api_key.empty() ? "off" : "on");
     fflush(stderr);
 
     std::mutex engine_mtx;
     std::atomic<uint64_t> req_seq{0};
     std::atomic<int> active_workers{0};
+    GenRegistry reg;
 
     while (!g_server_stop.load()) {
         pollfd pfd{};
@@ -1479,10 +1567,13 @@ int run_http_server(Qwen4Engine& engine, const ServerOptions& opts) {
         ::setsockopt(cli_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
         active_workers.fetch_add(1);
-        std::thread([cli_fd, &engine, &opts, &engine_mtx, &req_seq, &active_workers]() {
+        std::thread([cli_fd, &engine, &opts, &engine_mtx, &req_seq, &active_workers, &reg, &api_key]() {
             HttpRequest req;
             if (read_http_request(cli_fd, req)) {
-                if (req.method == "OPTIONS") {
+                if (!authorized(req, api_key)) {
+                    send_json_response(cli_fd, 401, "Unauthorized",
+                                       "{\"error\":{\"message\":\"Invalid API Key\",\"type\":\"authentication_error\"}}");
+                } else if (req.method == "OPTIONS") {
                     send_json_response(cli_fd, 204, "No Content", "");
                 } else if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
                     send_json_response(cli_fd, 200, "OK", "{\"status\":\"ok\"}");
@@ -1506,10 +1597,12 @@ int run_http_server(Qwen4Engine& engine, const ServerOptions& opts) {
                         + ",\"context_length\":" + std::to_string(engine.config().max_context)
                         + "}]}";
                     send_json_response(cli_fd, 200, "OK", mjson);
+                } else if (req.method == "GET" && req.path == "/slots") {
+                    send_json_response(cli_fd, 200, "OK", reg.slots_json());
                 } else if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/chat/completions")) {
                     std::lock_guard<std::mutex> lk(engine_mtx);
                     if (!g_server_stop.load() && !is_client_disconnected(cli_fd)) {
-                        handle_chat_completions(cli_fd, engine, opts, req.body, ++req_seq);
+                        handle_chat_completions(cli_fd, engine, opts, req.body, ++req_seq, reg);
                     }
                 } else {
                     send_json_response(cli_fd, 404, "Not Found",
