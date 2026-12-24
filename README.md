@@ -188,6 +188,10 @@ omp --model strix/qwen4-35b-a3b
 
 ---
 
+## Benchmark addendum
+
+See [Strix Halo measurements, December 2026](docs/strix-halo-benchmark-addendum.md) for a near-128K recall run, per-request timings, and a coding-agent task with the original fixture, resulting patch, and independent checks.
+
 ## Acknowledgements
 
 * Strix Halo unified-memory (GTT) configuration: the kernel/BIOS tweaks that unlock the large GPU-addressable memory pool this engine relies on for long-context and large-model operation are documented by Zypher Systems in [Unlocking the Beast: Pushing AMD Strix Halo to 120GB Unified VRAM under Linux](https://zyphersystems.com/blog/strix-halo-setup/).
