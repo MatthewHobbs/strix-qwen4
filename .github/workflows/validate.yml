@@ -1,0 +1,40 @@
+name: Validate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify benchmark evidence
+        working-directory: bench/dec-2026
+        run: |
+          python3 - <<'PY'
+          import ast
+          import json
+          from collections import Counter
+          from pathlib import Path
+
+          ast.parse(Path('context-suite.py').read_text())
+          rows = json.loads(Path('context-results.json').read_text())['results']
+          assert Counter(row['cat'] for row in rows) == {'coding': 9, 'reasoning': 9, 'recall': 9}
+          assert len({(row['id'], row['run']) for row in rows}) == 27
+          assert all(row['correct'] and row['decode_s'] > 0 for row in rows)
+          assert all(row['prompt_tokens'] > 126000 for row in rows if row['cat'] == 'recall')
+          PY
+          scratch=$(mktemp -d)
+          cp availability.py test_availability.py strix-result.patch check_availability.py "$scratch/"
+          cd "$scratch"
+          git apply strix-result.patch
+          python3 -m unittest -v
+          python3 check_availability.py
